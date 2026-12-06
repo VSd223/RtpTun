@@ -58,7 +58,7 @@ type obfsDirectConn struct {
 }
 
 func (c *obfsDirectConn) Read(b []byte) (int, error) {
-	wire := make([]byte, len(b)+80) // RTP-заголовок(12) + AEAD tag + padding
+	wire := make([]byte, len(b)+128)
 	for {
 		n, _, err := c.relay.ReadFrom(wire)
 		if err != nil {
@@ -71,8 +71,14 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 		if unwrapErr != nil {
 			continue
 		}
-		if !c.replay.accept(wire[:n]) {
+		if !c.replay.accept(c.wrapKey, wire[:n]) {
 			continue
+		}
+		if obfsHasExtension(wire[:n]) {
+			c.writeState.EnableExtension()
+			if c.cfg.Unified && obfsPeerAcceptsDual(wire[:n]) && c.writeState.EnableDual(c.wrapKey, c.cfg.SSRC) {
+				log.Printf("[ОБФ] RTP: активен двойной поток (голос + видео)")
+			}
 		}
 		return m, nil
 	}
@@ -260,6 +266,7 @@ func RunSession(
 	relay, err := tc.Allocate()
 	if err != nil {
 		if isAuthError(err) {
+			invalidateTeamsStoredCreds(creds.User)
 			handleAuthError(creds.CacheStreamID)
 		}
 		errStr := err.Error()
@@ -270,8 +277,9 @@ func RunSession(
 	}
 	defer relay.Close()
 
-	// Reset error count on successful allocation
+	// Reset error count & clear Pending flag on successful allocation
 	getStreamCache(creds.CacheStreamID).errorCount.Store(0)
+	confirmTeamsCredsWorking(creds.User)
 
 	log.Printf("[СЕССИЯ #%d] Relay: %s", sessionID, relay.LocalAddr())
 
@@ -310,6 +318,7 @@ func RunSession(
 		if obfsErr != nil {
 			return false, fmt.Errorf("RTP-obfs state: %w", obfsErr)
 		}
+		obfsWriteState.OfferExtension()
 		activeConn = &obfsDirectConn{
 			relay:      relay,
 			peer:       peer,
@@ -335,6 +344,7 @@ func RunSession(
 			if err != nil {
 				return false, fmt.Errorf("RTP-obfs state: %w", err)
 			}
+			obfsWriteState.OfferExtension()
 		}
 
 		relayWg.Add(2)
@@ -349,7 +359,7 @@ func RunSession(
 			defer relayWg.Done()
 			defer sessCancel()
 			// Max incoming: RTP header (12) + AEAD tag (16) + padding.
-			readBufLen := readBufSize + 80
+			readBufLen := readBufSize + 128
 			buf := make([]byte, readBufLen)
 			plain := make([]byte, readBufSize)
 			var replay replayWindow
@@ -369,8 +379,17 @@ func RunSession(
 						log.Printf("[СЕССИЯ #%d] OBFS unwrap: %v (n=%d)", sessionID, wrapErr, n)
 						continue
 					}
-					if !replay.accept(payload) {
+					if !replay.accept(tp.WrapKey, payload) {
 						continue
+					}
+					if obfsHasExtension(payload) {
+						obs := obfsWriteState
+						if obs != nil {
+							obs.EnableExtension()
+							if dtlsObfsCfg != nil && dtlsObfsCfg.Unified && obfsPeerAcceptsDual(payload) {
+								obs.EnableDual(tp.WrapKey, dtlsObfsCfg.SSRC)
+							}
+						}
 					}
 					payload = plain[:m]
 				}
@@ -826,7 +845,7 @@ func RunPing(
 				if err != nil {
 					continue
 				}
-				if !replay.accept(payload) {
+				if !replay.accept(tp.WrapKey, payload) {
 					continue
 				}
 				payload = plain[:m]

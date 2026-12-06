@@ -5,48 +5,68 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.core.*
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Notes
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.List
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Notes
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wdtt.client.ConnectionPipelineCard
 import com.wdtt.client.LogEntry
-import com.wdtt.client.TunnelManager
 import com.wdtt.client.RTpTUNColors
-import kotlinx.coroutines.Dispatchers
+import com.wdtt.client.TunnelManager
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+
+private data class GroupedLogItem(
+    val uid: String,
+    val entry: LogEntry,
+    val totalCount: Int
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -61,7 +81,9 @@ fun LogsTab() {
     val pipelineState by TunnelManager.connectionPipeline.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
 
-    var activeFilter by remember { mutableStateOf("all") } // all, errors, net, vk
+    var activeFilter by remember { mutableStateOf("all") }
+    var searchVisible by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(isRunning, connectedSinceMs) {
@@ -75,18 +97,45 @@ fun LogsTab() {
         TunnelManager.formatUptime(nowMs - connectedSinceMs)
     } else null
 
-    // Самые свежие логи ВВЕРХУ (новые события первыми, без необходимости прокрутки вниз)
     val topLogs = remember(currentLogs) {
         currentLogs.filter { it.key != "stats" }.reversed()
     }
 
-    val filteredLogs = remember(topLogs, activeFilter) {
-        when (activeFilter) {
+    // Группировка повторяющихся сообщений в одну строку с общим счётчиком xN
+    val groupedLogs = remember(topLogs, activeFilter, searchQuery) {
+        val filtered = when (activeFilter) {
             "errors" -> topLogs.filter { it.isError }
-            "net" -> topLogs.filter { it.key.contains("dns", ignoreCase = true) || it.key.contains("conn", ignoreCase = true) || it.key.contains("socks", ignoreCase = true) }
-            "vk" -> topLogs.filter { it.key.contains("vk", ignoreCase = true) || it.key.contains("captcha", ignoreCase = true) }
+            "net" -> topLogs.filter {
+                it.key.contains("dns", ignoreCase = true) ||
+                    it.key.contains("conn", ignoreCase = true) ||
+                    it.key.contains("socks", ignoreCase = true) ||
+                    it.key.contains("turn", ignoreCase = true)
+            }
+            "vk" -> topLogs.filter {
+                it.key.contains("vk", ignoreCase = true) ||
+                    it.key.contains("captcha", ignoreCase = true)
+            }
             else -> topLogs
+        }.let { list ->
+            val q = searchQuery.trim()
+            if (q.isEmpty()) list else list.filter { it.message.contains(q, ignoreCase = true) }
         }
+
+        val map = LinkedHashMap<String, GroupedLogItem>()
+        for (entry in filtered) {
+            val normMsg = entry.message.trim()
+            val existing = map[normMsg]
+            if (existing == null) {
+                map[normMsg] = GroupedLogItem(
+                    uid = "${entry.key}_$normMsg",
+                    entry = entry,
+                    totalCount = entry.count.coerceAtLeast(1)
+                )
+            } else {
+                map[normMsg] = existing.copy(totalCount = existing.totalCount + entry.count.coerceAtLeast(1))
+            }
+        }
+        map.values.toList()
     }
 
     val pinnedStatsMessage = remember(statsText, isRunning, isConnecting, currentLogs) {
@@ -105,76 +154,135 @@ fun LogsTab() {
     val isDark = isSystemInDarkTheme()
     val terminalBg = if (isDark) RTpTUNColors.terminalBgDark else RTpTUNColors.terminalBg
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val statusColor by animateColorAsState(
+        targetValue = when {
+            isRunning -> Color(0xFF00E676)
+            isConnecting -> MaterialTheme.colorScheme.primary
+            lastFatalError != null -> MaterialTheme.colorScheme.error
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = tween(250),
+        label = "log_status_color"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
         // ═══ Верхняя панель заголовка ═══
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.weight(1f)) {
                 Text(
-                    "Лог событий (Свежие вверху)",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    text = "Журнал событий",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                Text(
-                    text = when {
-                        isRunning -> "🟢 Туннель активен"
-                        isConnecting -> "⏳ Идёт подключение..."
-                        lastFatalError != null -> "🔴 Ошибка подключения"
-                        else -> "⚪ Готов к работе"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = when {
-                        isRunning -> Color(0xFF00E676)
-                        isConnecting -> MaterialTheme.colorScheme.primary
-                        lastFatalError != null -> MaterialTheme.colorScheme.error
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    fontWeight = FontWeight.SemiBold
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
+                    )
+                    Text(
+                        text = when {
+                            isRunning -> "Туннель активен"
+                            isConnecting -> "Подключение..."
+                            lastFatalError != null -> "Ошибка подключения"
+                            else -> "Готов к работе"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = statusColor,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
-            Row {
+
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                IconButton(onClick = {
+                    searchVisible = !searchVisible
+                    if (!searchVisible) searchQuery = ""
+                }) {
+                    Icon(
+                        imageVector = if (searchVisible) Icons.Rounded.Close else Icons.Rounded.Search,
+                        contentDescription = "Поиск",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
                 IconButton(onClick = { TunnelManager.clearLogs() }) {
-                    Icon(Icons.Default.Delete, contentDescription = "Clear", tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Rounded.Delete, contentDescription = "Очистить", tint = MaterialTheme.colorScheme.primary)
                 }
                 IconButton(onClick = {
                     val text = buildString {
                         if (pinnedStatsMessage != null) appendLine(pinnedStatsMessage)
-                        topLogs.asReversed().forEach { appendLine("${it.message} (x${it.count})") }
+                        groupedLogs.asReversed().forEach { item ->
+                            val suffix = if (item.totalCount > 1) " (x${item.totalCount})" else ""
+                            appendLine("${item.entry.message}$suffix")
+                        }
                     }.trim()
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("RTpTUN Logs", text))
-                    Toast.makeText(context, "Скопировано", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Логи скопированы", Toast.LENGTH_SHORT).show()
                 }) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = "Copy", tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Копировать", tint = MaterialTheme.colorScheme.primary)
                 }
                 IconButton(onClick = {
                     val uiLogText = buildString {
                         if (pinnedStatsMessage != null) appendLine(pinnedStatsMessage)
-                        topLogs.asReversed().forEach { appendLine("${it.message} (x${it.count})") }
+                        groupedLogs.asReversed().forEach { item ->
+                            val suffix = if (item.totalCount > 1) " (x${item.totalCount})" else ""
+                            appendLine("${item.entry.message}$suffix")
+                        }
                     }.trim()
                     exportFullLog(context, uiLogText)
                 }) {
-                    Icon(Icons.Default.Share, contentDescription = "Export logs", tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Rounded.Share, contentDescription = "Поделиться", tint = MaterialTheme.colorScheme.primary)
                 }
             }
         }
 
-        // ═══ Фатальная ошибка (Карточка) ═══
-        if (lastFatalError != null) {
+        AnimatedVisibility(
+            visible = searchVisible,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically()
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Поиск по логам...") },
+                leadingIcon = { Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp)) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        // ═══ Фатальная ошибка ═══
+        AnimatedVisibility(
+            visible = lastFatalError != null,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically()
+        ) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(14.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(20.dp))
                     Text(
                         text = lastFatalError.orEmpty(),
                         color = MaterialTheme.colorScheme.onErrorContainer,
@@ -187,42 +295,26 @@ fun LogsTab() {
                         clipboard.setPrimaryClip(ClipData.newPlainText("RTpTUN Error", lastFatalError.orEmpty()))
                         Toast.makeText(context, "Скопировано", Toast.LENGTH_SHORT).show()
                     }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy error", tint = MaterialTheme.colorScheme.onErrorContainer)
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy error", tint = MaterialTheme.colorScheme.onErrorContainer)
                     }
                     IconButton(onClick = { TunnelManager.lastFatalError.value = null }) {
-                        Icon(Icons.Default.Delete, contentDescription = "Dismiss", tint = MaterialTheme.colorScheme.onErrorContainer)
+                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = MaterialTheme.colorScheme.onErrorContainer)
                     }
                 }
             }
         }
 
-        // ═══ Чипы фильтрации логов ═══
+        // ═══ Фильтры с иконками в одну строку ═══
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            FilterChip(
-                selected = activeFilter == "all",
-                onClick = { activeFilter = "all" },
-                label = { Text("Все (${topLogs.size})") }
-            )
-            FilterChip(
-                selected = activeFilter == "errors",
-                onClick = { activeFilter = "errors" },
-                label = { Text("⚠️ Ошибки (${topLogs.count { it.isError }})") }
-            )
-            FilterChip(
-                selected = activeFilter == "net",
-                onClick = { activeFilter = "net" },
-                label = { Text("🌐 Сеть & DNS") }
-            )
-            FilterChip(
-                selected = activeFilter == "vk",
-                onClick = { activeFilter = "vk" },
-                label = { Text("🔒 VK / Капча") }
-            )
+            LogFilterPill("Все (${groupedLogs.size})", Icons.Rounded.List, activeFilter == "all") { activeFilter = "all" }
+            LogFilterPill("Ошибки (${topLogs.count { it.isError }})", Icons.Rounded.ErrorOutline, activeFilter == "errors") { activeFilter = "errors" }
+            LogFilterPill("Сеть & DNS", Icons.Rounded.Public, activeFilter == "net") { activeFilter = "net" }
+            LogFilterPill("VK / Капча", Icons.Rounded.Lock, activeFilter == "vk") { activeFilter = "vk" }
         }
 
         // ═══ Терминал логов ═══
@@ -230,19 +322,20 @@ fun LogsTab() {
             modifier = Modifier.fillMaxSize(),
             colors = CardDefaults.cardColors(containerColor = terminalBg),
             shape = RoundedCornerShape(20.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)),
+            elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
+            Column(modifier = Modifier.fillMaxSize().animateContentSize()) {
                 if (pinnedStatsMessage != null || uptimeText != null) {
                     Surface(
-                        color = RTpTUNColors.terminalBlue.copy(alpha = if (isDark) 0.18f else 0.12f),
+                        color = RTpTUNColors.terminalBlue.copy(alpha = if (isDark) 0.16f else 0.10f),
                         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -255,11 +348,9 @@ fun LogsTab() {
                                     fontSize = 12.sp,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.SemiBold,
-                                    lineHeight = 14.sp,
                                     maxLines = 1,
                                     softWrap = false,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                    textAlign = TextAlign.Start,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
                             } else {
@@ -270,12 +361,7 @@ fun LogsTab() {
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Icon(
-                                        Icons.Default.Timer,
-                                        contentDescription = null,
-                                        tint = RTpTUNColors.terminalBlue,
-                                        modifier = Modifier.size(14.dp)
-                                    )
+                                    Icon(Icons.Rounded.Timer, contentDescription = null, tint = RTpTUNColors.terminalBlue, modifier = Modifier.size(14.dp))
                                     Text(
                                         text = uptimeText,
                                         color = RTpTUNColors.terminalBlue,
@@ -288,54 +374,48 @@ fun LogsTab() {
                             }
                         }
                     }
-                    HorizontalDivider(
-                        color = RTpTUNColors.terminalBlue.copy(alpha = 0.35f),
-                        thickness = 1.dp
-                    )
+                    HorizontalDivider(color = RTpTUNColors.terminalBlue.copy(alpha = 0.28f), thickness = 1.dp)
                 }
 
-                // Визуальные узлы пайплайна подключения
                 AnimatedVisibility(
                     visible = pipelineState.visible || isConnecting || isRunning,
                     enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
+                    exit = fadeOut() + shrinkVertically()
                 ) {
                     Column {
                         ConnectionPipelineCard(
                             state = pipelineState,
                             isDark = isDark,
-                            logs = currentLogs,
+                            logs = currentLogs
                         )
-                        HorizontalDivider(
-                            color = RTpTUNColors.terminalBlue.copy(alpha = 0.20f),
-                            thickness = 1.dp
-                        )
+                        HorizontalDivider(color = RTpTUNColors.terminalBlue.copy(alpha = 0.18f), thickness = 1.dp)
                     }
                 }
 
-                if (filteredLogs.isEmpty() && pinnedStatsMessage == null && uptimeText == null && !pipelineState.visible) {
+                if (groupedLogs.isEmpty() && pinnedStatsMessage == null && uptimeText == null && !pipelineState.visible) {
                     Box(
                         modifier = Modifier.fillMaxSize().padding(32.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Notes,
+                                imageVector = Icons.Rounded.Notes,
                                 contentDescription = null,
-                                modifier = Modifier.size(64.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                modifier = Modifier.size(56.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
                             )
                             Text(
-                                text = "Логи пусты",
+                                text = "Событий пока нет",
                                 style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
                             )
                             Text(
-                                text = "Здесь будут отображаться свежие события туннеля",
+                                text = "Повторяющиеся сообщения автоматически объединяются в одну строку",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                                 textAlign = TextAlign.Center
@@ -343,21 +423,31 @@ fun LogsTab() {
                         }
                     }
                 } else {
-                    LaunchedEffect(filteredLogs.size) {
-                        if (filteredLogs.isNotEmpty()) {
+                    val newestKey = groupedLogs.firstOrNull()?.uid
+                    val newestCount = groupedLogs.firstOrNull()?.totalCount ?: 0
+                    LaunchedEffect(Unit) {
+                        if (groupedLogs.isNotEmpty()) {
+                            listState.scrollToItem(0)
+                        }
+                    }
+                    LaunchedEffect(newestKey, newestCount) {
+                        if (groupedLogs.isNotEmpty() && listState.firstVisibleItemIndex <= 2) {
                             listState.animateScrollToItem(0)
                         }
                     }
 
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(12.dp),
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         contentPadding = PaddingValues(bottom = 12.dp)
                     ) {
-                        items(filteredLogs, key = { it.key }) { entry ->
-                            LogLine(entry)
+                        items(groupedLogs, key = { it.uid }) { item ->
+                            LogLineCard(
+                                entry = item.entry,
+                                count = item.totalCount,
+                                modifier = Modifier.animateItem()
+                            )
                         }
                     }
                 }
@@ -367,55 +457,108 @@ fun LogsTab() {
 }
 
 @Composable
-fun LogLine(entry: LogEntry) {
-    val color = when {
+private fun LogFilterPill(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(
+            1.dp,
+            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+        )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = label,
+                maxLines = 1,
+                softWrap = false,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
+private fun LogLineCard(entry: LogEntry, count: Int, modifier: Modifier = Modifier) {
+    val accentColor = when {
         entry.isError -> RTpTUNColors.terminalRed
         entry.priority <= 2 -> RTpTUNColors.terminalGreen
         entry.priority == 3 -> RTpTUNColors.terminalBlue
-        else -> RTpTUNColors.terminalText
+        else -> RTpTUNColors.terminalText.copy(alpha = 0.85f)
     }
 
     var trigger by remember { mutableIntStateOf(0) }
-    LaunchedEffect(entry.count) { trigger++ }
+    LaunchedEffect(count) { trigger++ }
 
     val animatedScale by animateFloatAsState(
-        targetValue = if (trigger % 2 == 0) 1f else 1.05f,
+        targetValue = if (trigger % 2 == 0) 1f else 1.08f,
         animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
         label = "count_bump"
     )
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 3.dp),
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = accentColor.copy(alpha = if (entry.isError) 0.12f else 0.06f),
+        modifier = modifier.fillMaxWidth()
     ) {
-        Text(
-            text = entry.message,
-            color = color,
-            fontSize = 12.sp,
-            fontFamily = FontFamily.Monospace,
-            lineHeight = 16.sp,
-            modifier = Modifier.weight(1f)
-        )
-        if (entry.count > 1) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = color.copy(alpha = 0.2f),
-                modifier = Modifier.graphicsLayer {
-                    scaleX = animatedScale
-                    scaleY = animatedScale
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(accentColor)
+            )
+            Text(
+                text = entry.message,
+                color = accentColor,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                lineHeight = 16.sp,
+                modifier = Modifier.weight(1f)
+            )
+            if (count > 1) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = accentColor.copy(alpha = 0.22f),
+                    modifier = Modifier.graphicsLayer {
+                        scaleX = animatedScale
+                        scaleY = animatedScale
+                    }
+                ) {
+                    Text(
+                        text = "×$count",
+                        color = accentColor,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
                 }
-            ) {
-                Text(
-                    text = "x${entry.count}",
-                    color = color,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                )
             }
         }
     }

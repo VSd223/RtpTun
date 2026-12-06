@@ -22,13 +22,13 @@ const val UPDATE_CHECK_NEVER = -1
 const val DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 24
 
 private const val UPDATE_LOG_TAG = "RTpTUN"
-private const val GITHUB_RELEASES_URL = ""
-private const val GITHUB_LATEST_RELEASE_URL = ""
-private const val GITHUB_LATEST_RELEASE_WEB_URL = ""
-private const val GITHUB_RELEASE_TAG_URL_PREFIX = ""
-private const val GITHUB_RELEASE_BY_TAG_URL_PREFIX = ""
-private const val GITHUB_TAGS_URL = ""
-private const val GITHUB_TAG_TREE_URL_PREFIX = ""
+private const val GITHUB_RELEASES_URL = "https://api.github.com/repos/VSd223/RtpTun/releases"
+private const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/VSd223/RtpTun/releases/latest"
+private const val GITHUB_LATEST_RELEASE_WEB_URL = "https://github.com/VSd223/RtpTun/releases/latest"
+private const val GITHUB_RELEASE_TAG_URL_PREFIX = "https://github.com/VSd223/RtpTun/releases/tag/"
+private const val GITHUB_RELEASE_BY_TAG_URL_PREFIX = "https://api.github.com/repos/VSd223/RtpTun/releases/tags/"
+private const val GITHUB_TAGS_URL = "https://api.github.com/repos/VSd223/RtpTun/tags"
+private const val GITHUB_TAG_TREE_URL_PREFIX = "https://github.com/VSd223/RtpTun/tree/"
 private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = 30L * 60L * 1000L
 private val VERSION_NUMBER_REGEX = Regex("\\d+(?:\\.\\d+)*")
 

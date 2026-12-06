@@ -23,6 +23,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
@@ -213,8 +215,6 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val settingsStore = remember { SettingsStore(this) }
-            var isConfigReady by remember { mutableStateOf(false) }
-
             LaunchedEffect(Unit) {
                 withContext(Dispatchers.IO) {
                     SettingsStore.awaitMigrations(applicationContext)
@@ -222,7 +222,6 @@ class MainActivity : ComponentActivity() {
                     ProfilesStore(applicationContext).preload()
                 }
                 refreshPermissionStates()
-                isConfigReady = true
             }
 
             val themeMode by settingsStore.themeMode.collectAsStateWithLifecycle(initialValue = "system")
@@ -233,15 +232,7 @@ class MainActivity : ComponentActivity() {
             val scope = rememberCoroutineScope()
 
             RTpTUNTheme(themeMode = themeMode, dynamicColor = isDynamicColor, themePalette = themePalette) {
-                if (!isConfigReady) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        AppBackdrop(modifier = Modifier.matchParentSize())
-                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                    }
-                } else {
+                run {
                     MainScreen(
                         settingsStore = settingsStore,
                         themeMode = themeMode,
@@ -500,8 +491,10 @@ fun MainScreen(
     var previousTunnelRunning by remember { mutableStateOf(TunnelManager.running.value) }
     LaunchedEffect(tunnelRunning) {
         if (tunnelRunning && !previousTunnelRunning) {
-            delay(600)
-            selectedTab = 0
+            delay(5000)
+            if (TunnelManager.running.value) {
+                selectedTab = 0
+            }
         }
         previousTunnelRunning = tunnelRunning
     }
@@ -616,7 +609,7 @@ fun MainScreen(
             }
         }
 
-        kotlinx.coroutines.delay(2000)
+        kotlinx.coroutines.delay(700)
         runUpdateCheck("startup")
 
         while (isActive) {
@@ -644,23 +637,25 @@ fun MainScreen(
                     .padding(padding)
                     .consumeWindowInsets(padding)
             ) {
-                AnimatedContent(
-                    targetState = selectedTab,
-                    transitionSpec = {
-                        val direction = if (targetState > initialState) 1 else -1
-                        (androidx.compose.animation.slideInHorizontally(animationSpec = spring(dampingRatio = 0.82f, stiffness = 320f)) { width -> direction * width / 4 } +
-                         androidx.compose.animation.fadeIn(animationSpec = tween(220)) +
-                         scaleIn(animationSpec = spring(dampingRatio = 0.82f, stiffness = 320f), initialScale = 0.95f))
-                            .togetherWith(
-                                androidx.compose.animation.slideOutHorizontally(animationSpec = spring(dampingRatio = 0.82f, stiffness = 320f)) { width -> -direction * width / 4 } +
-                                androidx.compose.animation.fadeOut(animationSpec = tween(180)) +
-                                scaleOut(animationSpec = spring(dampingRatio = 0.82f, stiffness = 320f), targetScale = 0.95f)
-                            )
-                    },
+                val pagerState = rememberPagerState(initialPage = selectedTab.coerceIn(0, 4), pageCount = { 5 })
+                LaunchedEffect(selectedTab) {
+                    val target = selectedTab.coerceIn(0, 4)
+                    if (pagerState.currentPage != target) {
+                        if (kotlin.math.abs(pagerState.currentPage - target) == 1) {
+                            pagerState.animateScrollToPage(target, animationSpec = tween(140))
+                        } else {
+                            pagerState.scrollToPage(target)
+                        }
+                    }
+                }
+                HorizontalPager(
+                    state = pagerState,
+                    beyondViewportPageCount = 0,
+                    userScrollEnabled = false,
+                    key = { it },
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(bottom = navOverlayReserve),
-                    label = "tab_content"
+                        .padding(bottom = navOverlayReserve)
                 ) { tab ->
                     when (tab) {
                         0 -> SettingsTab(
@@ -714,6 +709,24 @@ fun MainScreen(
                     modifier = Modifier.align(Alignment.BottomCenter)
                 )
             }
+        }
+
+        pendingRelease?.let { release ->
+            AppUpdateDialog(
+                release = release,
+                onPostpone = {
+                    pendingRelease = null
+                    scope.launch {
+                        settingsStore.saveUpdatePostpone(release.versionTag, System.currentTimeMillis() + 12L * 60L * 60L * 1000L)
+                    }
+                },
+                onUpdate = {
+                    pendingRelease = null
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.releaseUrl)))
+                    } catch (_: Exception) {}
+                }
+            )
         }
     }
 }

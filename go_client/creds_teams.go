@@ -62,6 +62,11 @@ func fetchTeamsVkCreds(ctx context.Context, _ string, streamID int) (string, str
 	teamsMu.Lock()
 	defer teamsMu.Unlock()
 
+	if cached, ok := loadTeamsStoredCreds(); ok {
+		log.Printf("[STREAM %d] [VK Teams] Reusing verified cached credentials (marked Pending until tunnel confirms)", streamID)
+		return cached.Username, cached.Password, cloneStringSlice(cached.ServerAddrs), nil
+	}
+
 	var lastErr error
 	for attempt := 1; attempt <= teamsAttempts; attempt++ {
 		if err := teamsWait(ctx, attempt); err != nil {
@@ -76,6 +81,12 @@ func fetchTeamsVkCreds(ctx context.Context, _ string, streamID int) (string, str
 		teamsRecent = append(teamsRecent, time.Now())
 		if err == nil {
 			log.Printf("[STREAM %d] [VK Teams] Credentials received: TURN %s", streamID, strings.Join(addrs, ", "))
+			saveTeamsStoredCreds(TurnCredentials{
+				Username:    user,
+				Password:    pass,
+				ServerAddrs: cloneStringSlice(addrs),
+				ExpiresAt:   time.Now().Add(teamsReuseMaxAge),
+			}, true)
 			return user, pass, addrs, nil
 		}
 		lastErr = err

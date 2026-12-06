@@ -288,7 +288,7 @@ fun SettingsTabContent(
     val goDnsPreset by settingsStore.goDnsPreset.collectAsStateWithLifecycle(initialValue = "yandex")
     val goDnsCustomStored by settingsStore.goDnsCustom.collectAsStateWithLifecycle(initialValue = "")
     val goDnsDohCustomStored by settingsStore.goDnsDohCustom.collectAsStateWithLifecycle(initialValue = "")
-    val obfsMode by settingsStore.obfsMode.collectAsStateWithLifecycle(initialValue = "audio")
+    val obfsMode by settingsStore.obfsMode.collectAsStateWithLifecycle(initialValue = "unified")
     val interfaceRole by settingsStore.interfaceRole.collectAsStateWithLifecycle(initialValue = "admin")
     LaunchedEffect(socksPort) {
         socksPortInput = socksPort.toString()
@@ -326,7 +326,7 @@ fun SettingsTabContent(
 
     var showSecretsDialog by rememberSaveable { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
-    var initialized by remember { mutableStateOf(false) }
+    var initialized by rememberSaveable { mutableStateOf(false) }
 
     fun normalizeHashes(vararg hashes: String): String {
         return hashes
@@ -458,8 +458,38 @@ fun SettingsTabContent(
     }
 
     if (!initialized) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+        Box(
+            modifier = Modifier.fillMaxSize().padding(32.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                tonalElevation = 6.dp,
+                modifier = Modifier.widthIn(max = 280.dp).fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "RTpTUN",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(999.dp)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                    Text(
+                        text = "Загрузка профиля...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
         return
     }
@@ -799,25 +829,63 @@ fun SettingsTabContent(
                 tonalElevation = 6.dp
             ) {
                 Column(modifier = Modifier.padding(20.dp)) {
+                    var settingsCategory by rememberSaveable { mutableIntStateOf(0) }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Настройки", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                        Text("Настройки", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
                         IconButton(onClick = { showAppSettingsDialog = false }) {
                             Icon(Icons.Default.Close, contentDescription = "Закрыть")
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf(
+                                0 to "Сеть",
+                                1 to "Работа",
+                                2 to "Дизайн",
+                                3 to "Версия"
+                            ).forEach { (idx, title) ->
+                                val active = settingsCategory == idx
+                                Surface(
+                                    onClick = { settingsCategory = idx },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (active) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = title,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = if (active) FontWeight.Bold else FontWeight.Medium),
+                                        color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                     Spacer(Modifier.height(12.dp))
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 480.dp)
+                            .heightIn(max = 510.dp)
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         // ═══ Раздел: Оформление ═══
+                        if (settingsCategory == 2) {
                         Text(
                             "Оформление",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
@@ -924,9 +992,9 @@ fun SettingsTabContent(
                             }
                         }
 
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
+                        }
                         // ═══ Раздел: Поведение ═══
+                        if (settingsCategory == 1) {
                         Text(
                             "Поведение",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
@@ -1471,6 +1539,8 @@ fun SettingsTabContent(
                             }
                         }
 
+                        }
+                        if (settingsCategory == 0) {
                         Surface(
                             onClick = {
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -1634,31 +1704,44 @@ fun SettingsTabContent(
 
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                "Маскировка трафика",
+                                "Маскировка трафика (RTP / WebRTC)",
                                 style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
                             )
-                            Text(
-                                "RTP-пакеты под аудио (OPUS) или видео (H.264) звонок VK.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                listOf("audio" to "Аудио", "video" to "Видео").forEach { (mode, label) ->
-                                    FilterChip(
-                                        selected = obfsMode == mode,
-                                        onClick = {
-                                            if (!tunnelRunning) {
-                                                scope.launch { settingsStore.saveObfsMode(mode) }
-                                            }
-                                        },
-                                        label = { Text(label) },
-                                        enabled = !tunnelRunning,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                            listOf(
+                                Triple("unified", "Микс (Видео + Аудио)", "Двойной RTP-поток + заголовки WebRTC и точные метки времени (Рекомендуется)"),
+                                Triple("audio", "Аудио (OPUS)", "Лёгкий голосовой поток звонка VK (PT 111)"),
+                                Triple("video", "Видео (H.264)", "Крупные видеопакеты звонка VK (PT 96)")
+                            ).forEach { (mode, title, desc) ->
+                                val selected = obfsMode == mode
+                                Surface(
+                                    onClick = {
+                                        if (!tunnelRunning) {
+                                            scope.launch { settingsStore.saveObfsMode(mode) }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = if (selected) "● $title" else title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = desc,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
                             if (tunnelRunning) {
@@ -1670,8 +1753,8 @@ fun SettingsTabContent(
                             }
                         }
 
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
+                        }
+                        if (settingsCategory == 3) {
                         Text(
                             "О проекте RTpTUN",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
@@ -1680,8 +1763,23 @@ fun SettingsTabContent(
 
                         val currentVersion = remember { "v${com.rtptun.client.BuildConfig.VERSION_NAME.removePrefix("v")}" }
                         var isCheckingUpdates by remember { mutableStateOf(false) }
+                        var settingsReleaseDialog by remember { mutableStateOf<com.wdtt.client.AppReleaseInfo?>(null) }
                         val updateLatestVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
                         val updateLastError by settingsStore.updateLastError.collectAsStateWithLifecycle(initialValue = "")
+
+                        settingsReleaseDialog?.let { release ->
+                            com.wdtt.client.ui.AppUpdateDialog(
+                                release = release,
+                                onPostpone = { settingsReleaseDialog = null },
+                                onUpdate = {
+                                    settingsReleaseDialog = null
+                                    try {
+                                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(release.releaseUrl))
+                                        context.startActivity(intent)
+                                    } catch (_: Exception) {}
+                                }
+                            )
+                        }
 
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Row(
@@ -1785,9 +1883,9 @@ fun SettingsTabContent(
                                                         error = ""
                                                     )
                                                     if (isNewerVersion(currentVersion, release.versionTag, includeBetaUpdates)) {
-                                                        Toast.makeText(context, "Доступна новая версия: ${release.versionTag}", Toast.LENGTH_LONG).show()
+                                                        settingsReleaseDialog = release
                                                     } else {
-                                                        Toast.makeText(context, "У вас последняя версия!", Toast.LENGTH_SHORT).show()
+                                                        Toast.makeText(context, "У вас последняя версия ($currentVersion)!", Toast.LENGTH_SHORT).show()
                                                     }
                                                 } else {
                                                     settingsStore.saveUpdateState(
@@ -1808,7 +1906,8 @@ fun SettingsTabContent(
                                     shape = RoundedCornerShape(8.dp),
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                                 ) {
-                                    Text("Проверить", style = MaterialTheme.typography.labelMedium)
+                                    val hasNewer = updateLatestVersion.isNotBlank() && isNewerVersion(currentVersion, updateLatestVersion, includeBetaUpdates)
+                                    Text(if (hasNewer) "Обновить" else "Проверить", style = MaterialTheme.typography.labelMedium)
                                 }
                             }
 
@@ -1835,6 +1934,7 @@ fun SettingsTabContent(
                             }
 
                             Spacer(Modifier.height(12.dp))
+                        }
                         }
                     }
                     Spacer(Modifier.height(16.dp))
@@ -1865,14 +1965,25 @@ fun SettingsTabContent(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "RTpTUN",
-                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
-                color = MaterialTheme.colorScheme.primary,
+            Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable { showAboutDialog = true }
-            )
+            ) {
+                Text(
+                    text = "RTpTUN",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = "v${com.rtptun.client.BuildConfig.VERSION_NAME.removePrefix("v")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                    modifier = Modifier.padding(bottom = 3.dp)
+                )
+            }
 
             // Иконка настроек (шестеренка)
             IconButton(
