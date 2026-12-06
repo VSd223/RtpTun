@@ -1,5 +1,6 @@
 package com.wdtt.client
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -7,6 +8,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +29,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -95,6 +100,7 @@ fun ConnectionPipelineCard(
     state: ConnectionPipelineState,
     isDark: Boolean,
     modifier: Modifier = Modifier,
+    logs: List<LogEntry> = emptyList(),
 ) {
     if (!state.visible) return
 
@@ -105,6 +111,7 @@ fun ConnectionPipelineCard(
     val failedColor = RTpTUNColors.terminalRed
     val lineDone = doneColor.copy(alpha = 0.7f)
     val linePending = pendingColor
+    var detailsExpanded by rememberSaveable { mutableStateOf(true) }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -162,21 +169,102 @@ fun ConnectionPipelineCard(
                 else -> "⚪ Ожидание старта подключения..."
             }
 
-            Text(
-                text = statusSummary,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                color = when {
-                    state.failed != null -> failedColor
-                    state.current == ConnectionStep.DONE -> doneColor
-                    state.current != null -> currentColor
-                    else -> pendingColor
-                },
-                maxLines = 1,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { detailsExpanded = !detailsExpanded }
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = statusSummary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = when {
+                        state.failed != null -> failedColor
+                        state.current == ConnectionStep.DONE -> doneColor
+                        state.current != null -> currentColor
+                        else -> pendingColor
+                    },
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                )
+                Text(
+                    text = if (detailsExpanded) "▲" else "▼",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            AnimatedVisibility(visible = detailsExpanded) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    steps.forEach { step ->
+                        val visual = when {
+                            state.failed == step -> StepVisual.Failed
+                            state.completed.contains(step) || state.current == ConnectionStep.DONE -> StepVisual.Done
+                            state.current == step -> StepVisual.Current
+                            else -> StepVisual.Pending
+                        }
+                        val mark = when (visual) {
+                            StepVisual.Done -> "✓"
+                            StepVisual.Current -> "⏳"
+                            StepVisual.Failed -> "✕"
+                            StepVisual.Pending -> "•"
+                        }
+                        val rowColor = when (visual) {
+                            StepVisual.Done -> doneColor
+                            StepVisual.Current -> currentColor
+                            StepVisual.Failed -> failedColor
+                            StepVisual.Pending -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                        }
+                        val liveNote = resolveStepNote(step, visual, logs)
+                        Text(
+                            text = "$mark ${step.label}: $liveNote",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = rowColor,
+                            maxLines = 2,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
         }
+    }
+}
+
+private fun resolveStepNote(
+    step: ConnectionStep,
+    visual: StepVisual,
+    logs: List<LogEntry>,
+): String {
+    fun latestByPrefix(vararg keys: String): String? =
+        logs.lastOrNull { entry -> keys.any { k -> entry.key.startsWith(k) } }?.message
+
+    val fromLogs = when (step) {
+        ConnectionStep.DNS -> latestByPrefix("go_dns_precheck_ok", "go_dns_precheck_filtered")
+        ConnectionStep.VK -> latestByPrefix("vk_auth_fail", "vk_auth_ok", "vk_cookies_ok", "vk_auth_start", "vk_auth_rotate")
+        ConnectionStep.TURN -> latestByPrefix("turn_group_ok", "vk_auth_refresh_fail")
+        ConnectionStep.WORKERS -> latestByPrefix("config_info", "worker_diag_")
+        ConnectionStep.VPN -> latestByPrefix("vpn_start_error", "network_wg_kept")
+        ConnectionStep.RAW -> latestByPrefix("rawtun_start_error")
+        ConnectionStep.SOCKS -> latestByPrefix("socks_error", "socks_ready", "socks_wg_conf")
+        else -> null
+    }
+    if (!fromLogs.isNullOrBlank()) return fromLogs
+
+    return when (visual) {
+        StepVisual.Done -> "${step.detail} — успешно"
+        StepVisual.Current -> "${step.detail}…"
+        StepVisual.Failed -> "${step.detail} — ошибка"
+        StepVisual.Pending -> step.detail
     }
 }
 

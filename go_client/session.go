@@ -147,10 +147,15 @@ func dialTURNConn(turnAddr string, tcp bool) (net.PacketConn, io.Closer, error) 
 		return &connectedUDPConn{c}, c, nil
 	}
 
-	d := net.Dialer{Timeout: 10 * time.Second}
+	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 15 * time.Second}
 	c, err := d.Dial("tcp", turnAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("подключение TURN TCP: %w", err)
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
+		_ = tc.SetNoDelay(true)
 	}
 	return turn.NewSTUNConn(c), c, nil
 }
@@ -192,13 +197,14 @@ func RunSession(
 	}
 	turnAddr := net.JoinHostPort(urlhost, urlport)
 
-	turnConn, turnConnCloser, err := dialTURNConn(turnAddr, tp.TCPTransport)
+	useTCP := tp.useTCPForSession(sessionID)
+	turnConn, turnConnCloser, err := dialTURNConn(turnAddr, useTCP)
 	if err != nil {
 		return false, err
 	}
 	defer turnConnCloser.Close()
 
-	if tp.TCPTransport {
+	if useTCP {
 		log.Printf("[СЕССИЯ #%d] TURN TCP (%s)", sessionID, turnAddr)
 	} else {
 		log.Printf("[СЕССИЯ #%d] TURN UDP (%s)", sessionID, turnAddr)

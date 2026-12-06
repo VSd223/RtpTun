@@ -304,6 +304,7 @@ fun LogsTab() {
                         ConnectionPipelineCard(
                             state = pipelineState,
                             isDark = isDark,
+                            logs = currentLogs,
                         )
                         HorizontalDivider(
                             color = RTpTUNColors.terminalBlue.copy(alpha = 0.20f),

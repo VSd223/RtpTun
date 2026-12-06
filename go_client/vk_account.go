@@ -50,7 +50,9 @@ var TurnCredsResultChan = make(chan turnCredsPayload, 1)
 
 func setVkAuthMode(mode string) string {
 	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode != "anonymous" {
+	switch mode {
+	case "anonymous", "cookies", "account", vkAuthModeTeams:
+	default:
 		mode = "account"
 	}
 	vkAuthModeValue.Store(mode)

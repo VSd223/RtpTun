@@ -112,6 +112,8 @@ android {
             excludes += "/META-INF/DEPENDENCIES"
             excludes += "/META-INF/*.version"
             excludes += "/META-INF/kotlinx_*.version"
+            excludes += "/META-INF/version-control-info.textproto"
+            excludes += "/META-INF/com/android/build/gradle/app-metadata.properties"
         }
     }
 

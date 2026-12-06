@@ -44,3 +44,9 @@ captures/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local helper scripts & sensitive/scratch files
+*.py
+__pycache__/
+123.txt
+app/release/

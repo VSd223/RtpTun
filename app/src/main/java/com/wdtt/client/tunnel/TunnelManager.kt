@@ -253,6 +253,9 @@ object TunnelManager {
     }
 
     private fun updateLog(key: String, message: String, priority: Int, isError: Boolean = false) {
+        if (isError || key.startsWith("vk_") || key == "circuit_breaker" || key == "sys_exit" || key == "config_info") {
+            android.util.Log.d("WDTT", "[$key] $message")
+        }
         if (isError) {
             val list = logs.value
             if (list.none { it.key == key }) {
@@ -385,12 +388,15 @@ object TunnelManager {
                     .filter { it.isNotEmpty() }
                     .take(SettingsStore.MAX_VK_HASHES)
 
+                val cookiesMode = params.vkAuthMode.equals("cookies", ignoreCase = true)
+                val accountMode = params.vkAuthMode.equals("account", ignoreCase = true)
+                val teamsMode = params.vkAuthMode.equals("teams", ignoreCase = true)
                 if (params.peer.isBlank()) {
                     updateLog("peer_error", "Ошибка: Адрес сервера (peer) не указан в активном профиле", 99, true)
                     abortStart(isSwitching, "Адрес сервера не указан")
                     return@launch
                 }
-                if (hashList.isEmpty()) {
+                if (!teamsMode && hashList.isEmpty()) {
                     updateLog("hash_error", "Ошибка: Хеш не указан", 99, true)
                     abortStart(isSwitching, "Хеш не указан")
                     return@launch
@@ -411,17 +417,23 @@ object TunnelManager {
                     return@launch
                 }
 
-                val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
-                val accountMode = !params.vkAuthMode.equals("anonymous", ignoreCase = true)
-                val maxWorkers = if (accountMode) {
-                    SettingsStore.VK_ACCOUNT_MAX_WORKERS
-                } else {
-                    SettingsStore.maxAnonymousWorkers(hashCount)
+                val effectiveHashList = when {
+                    teamsMode -> emptyList()
+                    cookiesMode -> hashList.take(1)
+                    else -> hashList
+                }
+                val hashCount = if (teamsMode) 0 else effectiveHashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
+                val maxWorkers = when {
+                    teamsMode -> SettingsStore.VK_TEAMS_MAX_WORKERS
+                    cookiesMode -> SettingsStore.VK_COOKIES_MAX_WORKERS
+                    accountMode -> SettingsStore.VK_ACCOUNT_MAX_WORKERS
+                    else -> SettingsStore.maxAnonymousWorkers(hashCount)
                 }
                 val totalWorkers = params.workersPerHash.coerceIn(1, maxWorkers)
                 
                 val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
-                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers", 1)
+                val serverMasked = maskServerAddress(params.peer)
+                updateLog("config_info", "[$hashMode] Сервер: $serverMasked | Хешей=$hashCount | Потоков=$totalWorkers", 1)
 
 
                 // CRITICAL FIX: Use nativeLibraryDir with extractNativeLibs="true"
@@ -448,7 +460,7 @@ object TunnelManager {
                 val cmd = mutableListOf(
                     binaryPath,
                     "-peer", params.peer,
-                    "-vk", hashList.joinToString(","),
+                    "-vk", effectiveHashList.joinToString(","),
                     "-n", totalWorkers.toString(),
                     "-listen", "127.0.0.1:${params.port}"
                 )
@@ -464,13 +476,48 @@ object TunnelManager {
                 cmd.add("-captcha-mode")
                 cmd.add(params.captchaMode)
 
+                val effectiveVkAuthMode = when {
+                    teamsMode -> "teams"
+                    cookiesMode -> "cookies"
+                    accountMode -> "account"
+                    else -> "anonymous"
+                }
                 cmd.add("-vk-auth")
-                cmd.add(if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) "anonymous" else "account")
+                cmd.add(effectiveVkAuthMode)
 
-                if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
+                if (effectiveVkAuthMode == "teams") {
+                    updateLog("vk_teams_mode", "[КЛИЕНТ] Режим VK: VK Teams (без аккаунта и хешей)", 1, false)
+                } else if (effectiveVkAuthMode == "anonymous") {
                     cmd.add("-vk-anon-path")
                     cmd.add(params.vkAnonPath)
                     updateLog("vk_anon_path", "[КЛИЕНТ] Режим VK: ${params.vkAnonPath}", 1, false)
+                } else if (cookiesMode) {
+                    val scopedPool = com.wdtt.client.VkWebViewCookies.formatCallOnlyPool(params.vkCookies)
+                    val initialAccount = com.wdtt.client.VkWebViewCookies.initPool(scopedPool)
+                    if (scopedPool.isBlank() || initialAccount.isBlank()) {
+                        if (!forceStart) {
+                            failConnectionPipeline(ConnectionStep.VK)
+                            abortStart(isSwitching, "Введите VK cookies в настройках")
+                            return@launch
+                        }
+                    } else {
+                        val cookiesFile = File(context.filesDir, "vk_call_cookies.txt")
+                        withContext(Dispatchers.IO) {
+                            cookiesFile.writeText(scopedPool, Charsets.UTF_8)
+                            com.wdtt.client.VkWebViewCookies.injectCallOnlyCookiesIntoWebView(initialAccount)
+                        }
+                        cmd.add("-vk-cookies-file")
+                        cmd.add(cookiesFile.absolutePath)
+                        val poolCount = com.wdtt.client.VkWebViewCookies.poolSize()
+                        val selectedIdx = com.wdtt.client.VkWebViewCookies.currentPoolIndex() + 1
+                        updateLog(
+                            "vk_cookies_ok",
+                            if (poolCount > 1) "[VK Cookies] Пул: $poolCount акк., выбран случайный #$selectedIdx (1 хеш, $totalWorkers ворк.)"
+                            else "[VK Cookies] Call-only cookies загружены (1 хеш, $totalWorkers ворк.)",
+                            5,
+                            false
+                        )
+                    }
                 }
 
                 cmd.add("-go-dns")
@@ -495,7 +542,12 @@ object TunnelManager {
                     )
                 }
 
-                if (params.turnTcp) {
+                val effectiveTurnTransport = SettingsStore.normalizeTurnTransport(
+                    params.turnTransport.ifBlank { if (params.turnTcp) "tcp" else "udp" }
+                )
+                cmd.add("-turn-transport")
+                cmd.add(effectiveTurnTransport)
+                if (effectiveTurnTransport == "tcp") {
                     cmd.add("-turn-tcp")
                 }
 
@@ -567,17 +619,59 @@ object TunnelManager {
                     advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
                 }
 
-                if (!params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
+                if (accountMode || cookiesMode) {
                     try {
                         stats.value = "VK: вход в звонок…"
                         updateLog("vk_auth_start", "[VK Auth] Вход в звонок…", 5, false)
                         setConnectionPipelineCurrent(ConnectionStep.VK)
-                        val credsByHash = VkAuthWebViewManager.authenticateAll(appContext, hashList)
-                        val credsFile = VkAuthWebViewManager.writeCredsFile(appContext, credsByHash)
+                        val resolvedCreds = linkedMapOf<String, VkTurnCreds>()
+                        if (cookiesMode) {
+                            for (h in effectiveHashList.distinct()) {
+                                val cleanH = stripVkUrlStatic(h.trim())
+                                if (cleanH.length < 8) continue
+                                val bound = com.wdtt.client.VkWebViewCookies.cookiesForHash(params.vkCookies, cleanH)
+                                if (bound.isNotBlank()) {
+                                    withContext(Dispatchers.Main) {
+                                        com.wdtt.client.VkWebViewCookies.injectCallOnlyCookiesIntoWebView(bound)
+                                    }
+                                }
+                                val maxAttempts = com.wdtt.client.VkWebViewCookies.poolSize().coerceAtLeast(1)
+                                var lastErr: Exception? = null
+                                var got: VkTurnCreds? = null
+                                for (attempt in 1..maxAttempts) {
+                                    val res = VkAuthWebViewManager.authenticate(appContext, cleanH)
+                                    if (res.isSuccess) {
+                                        got = res.getOrNull()
+                                        break
+                                    }
+                                    lastErr = (res.exceptionOrNull() as? Exception) ?: Exception(res.exceptionOrNull()?.message ?: "VK auth failed")
+                                    if (attempt < maxAttempts && com.wdtt.client.VkWebViewCookies.markCurrentFailedAndRotate() != null) {
+                                        val nextIdx = com.wdtt.client.VkWebViewCookies.currentPoolIndex() + 1
+                                        updateLog("vk_auth_rotate", "[VK Cookies] Аккаунт отложен на 10 мин, переключаемся на #$nextIdx…", 10, false)
+                                    } else {
+                                        break
+                                    }
+                                }
+                                if (got != null) {
+                                    resolvedCreds[cleanH] = got
+                                } else if (effectiveHashList.size == 1) {
+                                    throw (lastErr ?: IllegalStateException("VK auth failed for $cleanH"))
+                                } else {
+                                    updateLog("vk_hash_isolated_$cleanH", "[ЗАЩИТА] Хеш ${cleanH.take(8)}… не отвечает — изолирован, остальные работают!", 30, true)
+                                    updateLog("vk_hash_hint", "[ИНСТРУКЦИЯ] Замените хеш через VK Звонки: VK → Звонки → Создать звонок → Вставьте ссылку.", 31, false)
+                                }
+                            }
+                            if (resolvedCreds.isEmpty()) {
+                                throw IllegalStateException("Ни один хеш не получил TURN-ключи")
+                            }
+                        } else {
+                            resolvedCreds.putAll(VkAuthWebViewManager.authenticateAll(appContext, effectiveHashList))
+                        }
+                        val credsFile = VkAuthWebViewManager.writeCredsFile(appContext, resolvedCreds)
                         cmd.add("-vk-creds-file")
                         cmd.add(credsFile.absolutePath)
                         stats.value = "Запуск туннеля…"
-                        updateLog("vk_auth_ok", "[VK Auth] TURN OK (${credsByHash.size})", 5, false)
+                        updateLog("vk_auth_ok", "[VK Auth] TURN OK (${resolvedCreds.size})", 5, false)
                         advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
@@ -850,8 +944,11 @@ object TunnelManager {
                             }
                             lineTrim.contains("9000") || lineTrim.contains("Call not found", true) -> {
                                 currentHashErrorCount++
-                                // Нужно больше попыток, так как 1 воркер может спамить
-                                if (currentHashErrorCount >= 10) {
+                                if (activeWorkers.value > 0) {
+                                    updateLog("vk_hash_isolated_runtime", "[ЗАЩИТА] Один из хешей отвалился, но активных потоков: ${activeWorkers.value}. Остальные работают.", 30, true)
+                                    updateLog("vk_hash_hint", "[ИНСТРУКЦИЯ] Замените хеш через VK Звонки: VK → Звонки → Создать звонок → Вставьте ссылку.", 31, false)
+                                } else if (currentHashErrorCount >= 10) {
+                                    updateLog("vk_hash_hint", "[ИНСТРУКЦИЯ] Замените хеш через VK Звонки: VK → Звонки → Создать звонок → Вставьте ссылку.", 31, false)
                                     handleHashError()
                                     return@forEachLine
                                 }
@@ -1064,6 +1161,15 @@ object TunnelManager {
                                 "err_dtls", "err_worker" -> shortenWorkerError(mainLine)
                                 else -> mainLine
                             }
+                            val isTransientWorkerReset = errorKey == "err_worker" && activeWorkers.value > 0 && (
+                                mainLine.contains("broken pipe", true) ||
+                                    mainLine.contains("connection abort", true) ||
+                                    mainLine.contains("connection reset", true)
+                            )
+                            if (isTransientWorkerReset) {
+                                android.util.Log.d("Go", maskIpsInText(mainLine))
+                                return@forEachLine
+                            }
                             updateLog(errorKey, errorMessage, 99, true)
                             val hint = goHint ?: connectionErrorHint(mainLine)
                             if (hint != null) {
@@ -1200,24 +1306,38 @@ object TunnelManager {
                             }
                         }
                         return@forEachLine
-                    } else if (lineTrim.isNotEmpty() && !lineTrim.contains("ВОРКЕР") && !lineTrim.contains("ПИНГ") && !lineTrim.contains("Байт/сек")) {
-                        // Если строка вообще ни подо что не подошла (например, panic или linker error)
-                        // [RAW-DIAG] из go_client (см. rawDiagf в go_client/raw_diag.go) — в обычном
-                        // (не подробном) режиме в UI-лог НЕ идут, только в logcat (см. ниже), иначе
-                        // экран логов забивается десятками технических строк на каждое подключение.
-                        // Реальный "немой зависон" всё равно будет виден: recvTunFD/readLoop таймауты
-                        // в итоге приводят к isError-строкам (FATAL_AUTH, таймауты пайплайна и т.п.),
-                        // которые показываются всегда независимо от режима.
-                        val isRawDiag = lineTrim.contains("[RAW-DIAG")
-                        if (isRawDiag) {
-                            // go_client's stdout не идёт через android.util.Log сам по
-                            // себе — без явного вызова здесь эти строки были бы видны
-                            // только в UI-логе приложения, но не в реальном logcat,
-                            // который тянет кнопка "Поделиться" на экране логов.
-                            if (isError) android.util.Log.w("Go", lineTrim) else android.util.Log.i("Go", lineTrim)
+                    } else if (lineTrim.contains("[ЗАЩИТА]") || lineTrim.contains("[ИНСТРУКЦИЯ]")) {
+                        val isShield = lineTrim.contains("[ЗАЩИТА]")
+                        updateLog(
+                            if (isShield) "vk_shield_${lineTrim.hashCode()}" else "vk_hash_hint",
+                            lineTrim,
+                            if (isShield) 30 else 31,
+                            isShield
+                        )
+                        if (isShield && lineTrim.contains("Замены аккаунта/хеша не произошло") && activeWorkers.value == 0) {
+                            handleCriticalError("Замените хеш или аккаунт VK — запуск остановлен.")
+                            return@forEachLine
                         }
+                    } else if (lineTrim.contains("[ГРУППА") && lineTrim.contains("Креды OK, TURN:")) {
+                        val srv = maskServerAddress(currentParams?.peer.orEmpty())
+                        val maskedLine = maskIpsInText(lineTrim)
+                        updateLog("turn_group_ok", "[$srv] $maskedLine", 4, false)
+                    } else if (lineTrim.contains("[VK Cookies]") && (lineTrim.contains("Пул") || lineTrim.contains("Ротация"))) {
+                        updateLog("vk_cookies_pool_${lineTrim.hashCode()}", lineTrim, 6, false)
+                    } else if (lineTrim.contains("[ВОРКЕР") && (isError || lineTrim.contains("486") || lineTrim.contains("переключились"))) {
+                        val srv = maskServerAddress(currentParams?.peer.orEmpty())
+                        val maskedLine = maskIpsInText(lineTrim)
+                        updateLog("worker_diag_${lineTrim.hashCode()}", "[$srv] $maskedLine", 20, isError)
+                    } else if (lineTrim.contains("[VK Teams]") || lineTrim.contains("TURN-транспорт:") || lineTrim.contains("VK auth mode:")) {
+                        val maskedLine = maskIpsInText(lineTrim)
+                        if (isError) android.util.Log.w("Go", maskedLine) else android.util.Log.i("Go", maskedLine)
+                        updateLog("go_core_${lineTrim.hashCode()}", maskedLine, 4, isError)
+                    } else if (lineTrim.isNotEmpty() && !lineTrim.contains("ВОРКЕР") && !lineTrim.contains("ПИНГ") && !lineTrim.contains("Байт/сек")) {
+                        // Выводим все диагностические логи ядра в logcat (тег "Go"), чтобы их можно было видеть и отправлять.
+                        val maskedLine = maskIpsInText(lineTrim)
+                        if (isError) android.util.Log.w("Go", maskedLine) else android.util.Log.i("Go", maskedLine)
                         if (isDetailedLogsEnabled || isError) {
-                            updateLog("go_unhandled_${lineTrim.hashCode()}", "[Go] $lineTrim", 3, isError)
+                            updateLog("go_unhandled_${lineTrim.hashCode()}", "[Go] $maskedLine", 3, isError)
                         }
                     }
                 }
@@ -1247,8 +1367,30 @@ object TunnelManager {
         }
     }
 
+    private fun maskServerAddress(addr: String): String {
+        val trimmed = addr.trim()
+        if (trimmed.isEmpty()) return "неизвестен"
+        val colonIdx = trimmed.lastIndexOf(':')
+        val host = if (colonIdx > 0 && !trimmed.contains(']')) trimmed.substring(0, colonIdx) else trimmed
+        val port = if (colonIdx > 0 && !trimmed.contains(']')) trimmed.substring(colonIdx) else ""
+        val ipv4 = host.split('.')
+        val maskedHost = when {
+            ipv4.size == 4 && ipv4.all { it.toIntOrNull() in 0..255 } -> "${ipv4[0]}.${ipv4[1]}.*.*"
+            ipv4.size >= 2 -> "${ipv4.first()}.***.${ipv4.last()}"
+            else -> host
+        }
+        return "$maskedHost$port"
+    }
+
+    private fun maskIpsInText(text: String): String {
+        return text.replace(Regex("""\b(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}\b""")) { m ->
+            "${m.groupValues[1]}.${m.groupValues[2]}.*.*"
+        }
+    }
+
     private fun handleCriticalError(message: String) {
-        updateLog("circuit_breaker", "[СТОП] $message", -1, true)
+        val srv = maskServerAddress(currentParams?.peer.orEmpty())
+        updateLog("circuit_breaker", "[СТОП][$srv] $message", -1, true)
         stop()
     }
 
@@ -1769,13 +1911,30 @@ object TunnelManager {
         }
         updateLog("vk_auth_refresh", "[VK Auth] Обновление TURN для ${hash.take(8)}…", 5, false)
         try {
-            val result = VkAuthWebViewManager.authenticate(ctx, hash)
-            val creds = result.getOrElse {
+            val isCookies = currentParams?.vkAuthMode?.equals("cookies", ignoreCase = true) == true
+            val maxAttempts = if (isCookies) com.wdtt.client.VkWebViewCookies.poolSize().coerceAtLeast(1) else 1
+            var creds: VkTurnCreds? = null
+            var lastErr: Throwable? = null
+            for (attempt in 1..maxAttempts) {
+                val result = VkAuthWebViewManager.authenticate(ctx, hash)
+                if (result.isSuccess) {
+                    creds = result.getOrNull()
+                    break
+                }
+                lastErr = result.exceptionOrNull()
+                if (isCookies && attempt < maxAttempts && com.wdtt.client.VkWebViewCookies.markCurrentFailedAndRotate() != null) {
+                    val nextIdx = com.wdtt.client.VkWebViewCookies.currentPoolIndex() + 1
+                    updateLog("vk_auth_refresh_rotate", "[VK Cookies] Аккаунт отложен на 10 мин, пробуем #$nextIdx…", 10, false)
+                } else {
+                    break
+                }
+            }
+            val resolved = creds ?: run {
                 writeTurnCredsError()
-                updateLog("vk_auth_refresh_fail", "[VK Auth] Ошибка: ${it.message}", 99, true)
+                updateLog("vk_auth_refresh_fail", "[VK Auth] Ошибка: ${lastErr?.message ?: "unknown"}", 99, true)
                 return
             }
-            writeTurnCreds(hash, creds)
+            writeTurnCreds(hash, resolved)
             updateLog("vk_auth_refresh_ok", "[VK Auth] TURN обновлены", 5, false)
         } catch (e: Exception) {
             writeTurnCredsError()
@@ -1913,7 +2072,8 @@ object TunnelManager {
     }
 
     private fun isAccountVkAuthActive(): Boolean =
-        currentParams?.vkAuthMode?.equals("anonymous", ignoreCase = true) == false
+        currentParams?.vkAuthMode?.equals("account", ignoreCase = true) == true ||
+            currentParams?.vkAuthMode?.equals("cookies", ignoreCase = true) == true
 
     private fun pipelineTimeoutFor(step: ConnectionStep): Long = when (step) {
         ConnectionStep.VK -> PIPELINE_VK_STEP_TIMEOUT_MS
@@ -2167,7 +2327,8 @@ data class TunnelParams(
     val protocol: String = "udp",
     val captchaMode: String = "auto", // "auto", "wv" или "rjs"
     val captchaSolveMethod: String = "auto", // "manual" или "auto"
-    val vkAuthMode: String = "anonymous", // "account" или "anonymous"
+    val vkAuthMode: String = "anonymous", // "account", "cookies" или "anonymous"
+    val vkCookies: String = "", // call-only cookies VK
     val vkAnonPath: String = "vkcalls", // "vkcalls" или "legacy" (только anonymous)
     val goDnsArg: String = "yandex", // yandex/cloudflare/google, doh-*, custom:IP, doh:URL
     val obfsMode: String = "audio", // "audio" or "video"
@@ -2180,6 +2341,8 @@ data class TunnelParams(
     val noDtls: Boolean = false,
     /** TURN-relay по TCP вместо UDP — обход UDP-душения на некоторых сетях (напр. Ростелеком). */
     val turnTcp: Boolean = false,
+    /** Транспорт до TURN: "udp", "tcp" или "mixed". */
+    val turnTransport: String = "udp",
     val detailedLogs: Boolean = false
 ) {
     /** Go поднимает локальный SOCKS5 (userspace WG) вместо Android GoBackend — верно и для socks, и для rawtun. */

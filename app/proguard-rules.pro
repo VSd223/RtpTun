@@ -18,3 +18,6 @@
 -keep class androidx.work.impl.WorkDatabase_Impl$* { *; }
 -keep class androidx.room.** { *; }
 
+# Anonymize source file names in release stacktraces
+-renamesourcefileattribute SourceFile
+

@@ -84,7 +84,8 @@ object SubscriptionImport {
 
         if (jsonStr.startsWith("ptvb://config") || jsonStr.startsWith("ptvb:config") ||
             jsonStr.startsWith("wdtt://config") || jsonStr.startsWith("wdtt:config") ||
-            jsonStr.startsWith("qwdtt://config") || jsonStr.startsWith("qwdtt:config")) {
+            jsonStr.startsWith("qwdtt://config") || jsonStr.startsWith("qwdtt:config") ||
+            jsonStr.startsWith("rtptun://config") || jsonStr.startsWith("rtptun:config")) {
             val single = ConfigCipher.parseSingleLineConfig(jsonStr) ?: return null
             return ParsedRemoteSubscription(profiles = listOf(single), subscriptionName = single.name)
         }
@@ -170,6 +171,10 @@ object SubscriptionImport {
         val port = jsonObj.optInt("port", jsonObj.optInt("listenPort", 9000))
         val pass = jsonObj.optString("password", jsonObj.optString("pass", ""))
         val traffic = jsonObj.optDouble("trafficMb", jsonObj.optDouble("trafficUsedMb", 0.0))
+        val rawCookies = jsonObj.optString("vkc", jsonObj.optString("vkCookies", jsonObj.optString("cookies", "")))
+        val vkCookies = ConfigCipher.decryptCookiesToken(rawCookies)
+        val vkAuthMode = jsonObj.optString("vkAuthMode", jsonObj.optString("vkAuth", ""))
+            .ifBlank { if (vkCookies.isNotEmpty()) "cookies" else "" }
         return ConnectionProfile(
             id = UUID.randomUUID().toString(),
             name = name,
@@ -180,7 +185,9 @@ object SubscriptionImport {
             password = pass,
             trafficMb = traffic.coerceAtLeast(0.0),
             groupId = "",
-            useGlobalHashes = hashes.isBlank()
+            useGlobalHashes = hashes.isBlank() && !vkAuthMode.equals("teams", ignoreCase = true),
+            vkCookies = vkCookies,
+            vkAuthMode = vkAuthMode
         )
     }
 
@@ -197,6 +204,11 @@ object SubscriptionImport {
             val workers = uri.getQueryParameter("workers")?.toIntOrNull() ?: 9
             val port = uri.getQueryParameter("port")?.toIntOrNull() ?: 9000
             val pass = uri.getQueryParameter("pass") ?: uri.getQueryParameter("password") ?: ""
+            val rawVkc = uri.getQueryParameter("vkc") ?: uri.getQueryParameter("vkCookies") ?: ""
+            val vkCookies = ConfigCipher.decryptCookiesToken(rawVkc)
+            val vkAuthMode = (uri.getQueryParameter("vkAuth") ?: uri.getQueryParameter("vkAuthMode") ?: "")
+                .ifBlank { if (vkCookies.isNotEmpty()) "cookies" else "" }
+            val locked = uri.getQueryParameter("locked") == "1" || rawVkc.startsWith("vkc1:") || rawVkc.startsWith("vkc2:")
             ConnectionProfile(
                 id = UUID.randomUUID().toString(),
                 name = name,
@@ -205,7 +217,10 @@ object SubscriptionImport {
                 workersPerHash = workers,
                 listenPort = port,
                 password = pass,
-                useGlobalHashes = hashes.isBlank()
+                useGlobalHashes = hashes.isBlank() && !vkAuthMode.equals("teams", ignoreCase = true),
+                isReadOnly = locked,
+                vkCookies = vkCookies,
+                vkAuthMode = vkAuthMode
             )
         } catch (_: Exception) {
             null

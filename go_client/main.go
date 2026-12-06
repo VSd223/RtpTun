@@ -171,9 +171,11 @@ func main() {
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
 	connPassword := flag.String("password", "", "пароль подключения")
 	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
-	vkAuthMode := flag.String("vk-auth", "anonymous", "режим VK авторизации (account/anonymous)")
+	vkAuthMode := flag.String("vk-auth", "anonymous", "режим VK авторизации (account/cookies/anonymous/teams)")
 	vkAnonPath := flag.String("vk-anon-path", "vkcalls", "анонимный путь VK TURN (vkcalls/legacy)")
 	vkCredsFile := flag.String("vk-creds-file", "", "файл с TURN кредами от аккаунта VK")
+	vkCookiesFile := flag.String("vk-cookies-file", "", "файл с cookies VK (используются только для звонков)")
+	vkCookiesRaw := flag.String("vk-cookies", "", "строка cookies VK (используются только для звонков)")
 	goDNS := flag.String("go-dns", "yandex", "DNS для VK (yandex/cloudflare/google, doh-yandex/doh-cloudflare/doh-google, custom:IP или doh:URL)")
 	obfsMode := flag.String("obfs", "audio", "режим обфускации (audio/video)")
 	checkHashes := flag.Bool("check-hashes", false, "проверить VK-хеши и выйти")
@@ -184,6 +186,7 @@ func main() {
 	socksPass := flag.String("socks-pass", "", "пароль SOCKS5")
 	noDTLS := flag.Bool("notls", false, "прямой режим: RTP-obfs AEAD без DTLS поверх TURN (нужен сервер с -listen-direct)")
 	turnTCP := flag.Bool("turn-tcp", false, "соединяться с TURN-relay по TCP вместо UDP (обход UDP-душения на некоторых сетях, напр. Ростелеком)")
+	turnTransport := flag.String("turn-transport", "", "транспорт до TURN-relay: udp, tcp или mixed (переопределяет -turn-tcp)")
 	tunFdSock := flag.String("tun-fd-sock", "", "unix-сокет для получения TUN fd от Android (только -mode rawtun)")
 
 	flag.Parse()
@@ -207,8 +210,23 @@ func main() {
 	if err := loadVkCredsFile(*vkCredsFile); err != nil {
 		log.Fatalf("[КЛИЕНТ] Ошибка чтения vk-creds-file: %v", err)
 	}
+	if err := loadVkCookiesFile(*vkCookiesFile); err != nil {
+		log.Fatalf("[КЛИЕНТ] Ошибка чтения vk-cookies-file: %v", err)
+	}
+	if strings.TrimSpace(*vkCookiesRaw) != "" {
+		if err := setVkCookiesRaw(*vkCookiesRaw); err != nil {
+			log.Fatalf("[КЛИЕНТ] Ошибка разбора vk-cookies: %v", err)
+		}
+	}
+	if activeVkAuthMode == "cookies" && !hasVkCookies() {
+		log.Println("[КЛИЕНТ] Внимание: режим -vk-auth cookies без загруженных cookies, будет использован fallback")
+	}
 
 	hashes := ParseHashes(*vkHash)
+	if activeVkAuthMode == "cookies" && len(hashes) > 1 {
+		log.Printf("[КЛИЕНТ] Режим VK Cookies: используется 1 хеш (из %d)", len(hashes))
+		hashes = hashes[:1]
+	}
 	if *checkHashes {
 		if len(hashes) == 0 {
 			log.Fatal("[CHECK] Нужен -vk со списком хешей")
@@ -227,7 +245,7 @@ func main() {
 		log.Printf("[КЛИЕНТ] VK anon path: %s", activeVkAnonPath)
 	}
 
-	if *peerAddr == "" || *vkHash == "" {
+	if *peerAddr == "" || (*vkHash == "" && activeVkAuthMode != vkAuthModeTeams) {
 		log.Fatal("[КЛИЕНТ] Нужны -peer и -vk")
 	}
 
@@ -236,7 +254,7 @@ func main() {
 		log.Fatalf("[КЛИЕНТ] Ошибка разбора пира: %v", err)
 	}
 
-	if len(hashes) == 0 {
+	if len(hashes) == 0 && activeVkAuthMode != vkAuthModeTeams {
 		log.Fatal("[КЛИЕНТ] Нет хешей VK")
 	}
 
@@ -251,11 +269,26 @@ func main() {
 	}
 
 	// Лимит воркеров
-	maxWorkers := 108
+	maxWorkers := 162
 	if *numW > maxWorkers {
 		*numW = maxWorkers
 	}
-	if getVkAuthMode() == "account" {
+	if getVkAuthMode() == "cookies" {
+		cookiesMaxWorkers := len(hashes) * 8
+		if cookiesMaxWorkers < 8 {
+			cookiesMaxWorkers = 8
+		}
+		if cookiesMaxWorkers > 32 {
+			cookiesMaxWorkers = 32
+		}
+		if *numW > cookiesMaxWorkers {
+			log.Printf("[КЛИЕНТ] Режим VK Cookies (звонки): потоков %d -> %d (макс. %d для %d хеш.)", *numW, cookiesMaxWorkers, cookiesMaxWorkers, len(hashes))
+			*numW = cookiesMaxWorkers
+		}
+		if *numW < 1 {
+			*numW = 4
+		}
+	} else if getVkAuthMode() == "account" {
 		const accountMaxWorkers = 4
 		if *numW > accountMaxWorkers {
 			log.Printf("[КЛИЕНТ] Аккаунт VK: TURN-квота ~%d relay на сессию, потоков %d -> %d", accountMaxWorkers, *numW, accountMaxWorkers)
@@ -264,6 +297,25 @@ func main() {
 		if *numW < 1 {
 			*numW = 1
 		}
+	} else if getVkAuthMode() == vkAuthModeTeams {
+		const teamsMaxWorkers = 54
+		if *numW > teamsMaxWorkers {
+			log.Printf("[КЛИЕНТ] VK Teams: макс. %d потоков (6 групп по %d), %d -> %d", teamsMaxWorkers, workersPerGroup, *numW, teamsMaxWorkers)
+			*numW = teamsMaxWorkers
+		}
+		if *numW < workersPerGroup {
+			*numW = workersPerGroup
+		}
+		*numW = (*numW / workersPerGroup) * workersPerGroup
+		// VK Teams не использует внешние хеши: по одной синтетической группе на каждые 9 воркеров.
+		teamsGroups := (*numW + workersPerGroup - 1) / workersPerGroup
+		if teamsGroups < 1 {
+			teamsGroups = 1
+		}
+		hashes = make([]string, teamsGroups)
+		for i := range hashes {
+			hashes[i] = fmt.Sprintf("teams-group-%d", i+1)
+		}
 	} else {
 		if *numW < workersPerGroup {
 			*numW = workersPerGroup
@@ -271,15 +323,27 @@ func main() {
 		*numW = (*numW / workersPerGroup) * workersPerGroup
 	}
 
+	activeTurnTransport := strings.ToLower(strings.TrimSpace(*turnTransport))
+	switch activeTurnTransport {
+	case "tcp", "udp", "mixed":
+	default:
+		if *turnTCP {
+			activeTurnTransport = "tcp"
+		} else {
+			activeTurnTransport = "udp"
+		}
+	}
+
 	tp := &TurnParams{
-		Host:         *host,
-		Port:         *port,
-		Hashes:       hashes,
-		WrapKey:      wrapKey,
-		ObfsMode:     normalizeObfsMode(*obfsMode),
-		NoDTLS:       *noDTLS,
-		RawMode:      activeConnMode == "rawtun",
-		TCPTransport: *turnTCP,
+		Host:          *host,
+		Port:          *port,
+		Hashes:        hashes,
+		WrapKey:       wrapKey,
+		ObfsMode:      normalizeObfsMode(*obfsMode),
+		NoDTLS:        *noDTLS,
+		RawMode:       activeConnMode == "rawtun",
+		TCPTransport:  activeTurnTransport == "tcp",
+		TurnTransport: activeTurnTransport,
 	}
 
 	if *pingOnly {
@@ -342,9 +406,12 @@ func main() {
 	log.Printf("[КЛИЕНТ] Воркеров: %d (групп: %d, по %d)", *numW, numGroups, workersPerGroup)
 	log.Printf("[КЛИЕНТ] Хешей: %d", len(hashes))
 	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s", *listen, *peerAddr)
-	if *turnTCP {
+	switch activeTurnTransport {
+	case "tcp":
 		log.Printf("[КЛИЕНТ] TURN-транспорт: TCP")
-	} else {
+	case "mixed":
+		log.Printf("[КЛИЕНТ] TURN-транспорт: Смешанный (TCP + UDP)")
+	default:
 		log.Printf("[КЛИЕНТ] TURN-транспорт: UDP")
 	}
 	log.Printf("[КЛИЕНТ] Режим: %s", activeConnMode)

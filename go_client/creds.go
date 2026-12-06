@@ -257,11 +257,15 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 		return "", "", nil, err
 	}
 
+	lifetime := credentialLifetime - cacheSafetyMargin
+	if getVkAuthMode() == vkAuthModeTeams {
+		lifetime = teamsReuseMaxAge
+	}
 	cache.creds = TurnCredentials{
 		Username:    user,
 		Password:    pass,
 		ServerAddrs: addrs,
-		ExpiresAt:   time.Now().Add(credentialLifetime - cacheSafetyMargin),
+		ExpiresAt:   time.Now().Add(lifetime),
 		Link:        link,
 	}
 	return user, pass, cloneStringSlice(addrs), nil
@@ -302,8 +306,13 @@ func fetchVkCredsSerialized(ctx context.Context, link string, streamID int) (str
 // ─── Main credential fetcher (rotates through stable credential sets) ───
 
 func fetchVkCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
-	if getVkAuthMode() == "account" {
+	switch getVkAuthMode() {
+	case "cookies":
+		return fetchCookieVkCreds(ctx, link, streamID)
+	case "account":
 		return fetchAccountVkCreds(ctx, link, streamID)
+	case vkAuthModeTeams:
+		return fetchTeamsVkCreds(ctx, link, streamID)
 	}
 
 	if time.Now().Unix() < globalCaptchaLockout.Load() {

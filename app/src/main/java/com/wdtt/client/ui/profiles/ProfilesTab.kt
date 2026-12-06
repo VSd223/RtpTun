@@ -691,7 +691,7 @@ fun ProfilesTab(
             .map { stripVkUrlStatic(it) }
             .filter { it.isNotBlank() }
             .joinToString(",")
-        val workers = (workersInput.toIntOrNull() ?: 18).coerceIn(1, 108)
+        val workers = (workersInput.toIntOrNull() ?: 18).coerceIn(1, 162)
         val port = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000
         val password = passwordInput.trim()
         
@@ -723,7 +723,9 @@ fun ProfilesTab(
                         password = password,
                         trafficMb = existingTraffic,
                         groupId = existingGroupId,
-                        useGlobalHashes = false
+                        useGlobalHashes = false,
+                        vkCookies = existingProfile?.vkCookies ?: "",
+                        vkAuthMode = existingProfile?.vkAuthMode ?: ""
                     )
                 )
                 Toast.makeText(context, "Профиль «$name» сохранен ✓", Toast.LENGTH_SHORT).show()
@@ -805,7 +807,7 @@ fun ProfilesTab(
                         .filter { it.isNotBlank() && it.length >= 16 }
                         .size
                         .coerceAtLeast(1)
-                    val maxWorkersForHashes = (filledHashCount * 27).coerceIn(27, 108)
+                    val maxWorkersForHashes = (filledHashCount * 27).coerceIn(27, 162)
                     val currentWorkersVal = (workersInput.toFloatOrNull() ?: 18f).coerceIn(1f, maxWorkersForHashes.toFloat())
 
                     Column(
@@ -856,7 +858,7 @@ fun ProfilesTab(
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            listOf(9, 18, 27, 36, 54, 81, 108).filter { it <= maxWorkersForHashes }.forEach { preset ->
+                            listOf(9, 18, 27, 36, 54, 81, 108, 135, 162).filter { it <= maxWorkersForHashes }.forEach { preset ->
                                 FilterChip(
                                     selected = currentWorkersVal.roundToInt() == preset,
                                     onClick = { workersInput = preset.toString() },
@@ -1268,11 +1270,7 @@ fun ProfilesTab(
                 Button(
                     onClick = {
                         scope.launch {
-                            val existing = profiles.find { it.peer.equals(profile.peer, ignoreCase = true) && it.groupId == profile.groupId }
-                            if (existing != null) {
-                                profilesStore.deleteProfile(existing.id)
-                            }
-                            profilesStore.saveProfile(profile)
+                            profilesStore.saveProfile(profile.copy(id = java.util.UUID.randomUUID().toString()))
                             Toast.makeText(context, "Профиль «${profile.name}» сохранен!", Toast.LENGTH_SHORT).show()
                             scannedProfile = null
                         }

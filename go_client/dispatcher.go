@@ -328,13 +328,15 @@ func (d *Dispatcher) readLoop() {
 		}
 
 		chunk := chunkSizeFor(pktSize)
+		if nw <= 8 && chunk > 24 {
+			chunk = 24
+		}
 
 		if d.chunkStartTs == 0 {
 			d.chunkStartTs = now
 		} else if now-d.chunkStartTs >= maxDwellMS {
-			// Текущий relay слишком долго держит chunk — переключаемся,
-			// не дожидаясь конца chunk'а по счётчику.
-			d.rrIndex = (d.rrIndex + 1) % nw
+			// Текущий relay слишком долго держит chunk — переключаемся на наименее загруженный.
+			d.rrIndex = d.pickLeastLoadedWorkerLocked((d.rrIndex + 1) % nw)
 			d.rrCount = 0
 			d.chunkStartTs = now
 		}
@@ -342,21 +344,37 @@ func (d *Dispatcher) readLoop() {
 		sent := false
 		idx := d.rrIndex % nw
 
-		// Пробуем текущий worker (chunk affinity)
+		// Если очередь текущего worker'а заметно выше, чем у соседа — переключаемся заранее
 		w := d.workers[idx]
+		if curLen := len(w.SendCh); curLen >= 8 {
+			bestIdx := d.pickLeastLoadedWorkerLocked((idx + 1) % nw)
+			if bestIdx != idx && len(d.workers[bestIdx].SendCh)*2 <= curLen {
+				idx = bestIdx
+				d.rrIndex = bestIdx
+				d.rrCount = 0
+				d.chunkStartTs = now
+				w = d.workers[idx]
+			}
+		}
+
+		// Пробуем текущий worker (chunk affinity)
 		select {
 		case w.SendCh <- pkt:
 			sent = true
 			d.rrCount++
 			if d.rrCount >= chunk {
-				d.rrIndex = (idx + 1) % nw
+				d.rrIndex = d.pickLeastLoadedWorkerLocked((idx + 1) % nw)
 				d.rrCount = 0
 				d.chunkStartTs = now
 			}
 		default:
-			// Текущий worker перегружен — ищем свободный, начинаем новый chunk
-			for i := 1; i < nw; i++ {
-				altIdx := (idx + i) % nw
+			// Текущий worker перегружен — ищем наименее загруженный свободный
+			bestIdx := d.pickLeastLoadedWorkerLocked((idx + 1) % nw)
+			for i := 0; i < nw; i++ {
+				altIdx := (bestIdx + i) % nw
+				if altIdx == idx {
+					continue
+				}
 				select {
 				case d.workers[altIdx].SendCh <- pkt:
 					sent = true
@@ -442,4 +460,25 @@ func (d *Dispatcher) writeLoop() {
 			putPktBuf(pkt)
 		}
 	}
+}
+
+func (d *Dispatcher) pickLeastLoadedWorkerLocked(startIdx int) int {
+	nw := len(d.workers)
+	if nw <= 1 {
+		return 0
+	}
+	bestIdx := startIdx % nw
+	bestLen := len(d.workers[bestIdx].SendCh)
+	for i := 1; i < nw; i++ {
+		idx := (startIdx + i) % nw
+		qLen := len(d.workers[idx].SendCh)
+		if qLen < bestLen {
+			bestLen = qLen
+			bestIdx = idx
+			if bestLen == 0 {
+				break
+			}
+		}
+	}
+	return bestIdx
 }

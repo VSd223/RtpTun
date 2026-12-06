@@ -77,7 +77,7 @@ fun AntiBlockTab(
     var dnsTestResult by remember { mutableStateOf<String?>(null) }
     var dnsDropdownExpanded by remember { mutableStateOf(false) }
 
-    val turnTcpEnabled by settingsStore.turnTcpEnabled.collectAsStateWithLifecycle(initialValue = true)
+    val turnTransportMode by settingsStore.turnTransportMode.collectAsStateWithLifecycle(initialValue = "tcp")
     val noDtlsEnabled by settingsStore.noDtlsEnabled.collectAsStateWithLifecycle(initialValue = false)
     val manualPortsEnabled by settingsStore.manualPortsEnabled.collectAsStateWithLifecycle(initialValue = false)
     val serverDtlsPort by settingsStore.serverDtlsPort.collectAsStateWithLifecycle(initialValue = 56000)
@@ -707,16 +707,23 @@ fun AntiBlockTab(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         FilterChip(
-                            selected = !turnTcpEnabled,
-                            onClick = { scope.launch { settingsStore.saveTurnTcpEnabled(false) } },
-                            label = { Text("⚡ UDP (Быстрый)") },
+                            selected = turnTransportMode == "udp",
+                            onClick = { scope.launch { settingsStore.saveTurnTransportMode("udp") } },
+                            label = { Text("⚡ UDP") },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp)
                         )
                         FilterChip(
-                            selected = turnTcpEnabled,
-                            onClick = { scope.launch { settingsStore.saveTurnTcpEnabled(true) } },
-                            label = { Text("🔒 TCP / TURN-TCP") },
+                            selected = turnTransportMode == "tcp",
+                            onClick = { scope.launch { settingsStore.saveTurnTransportMode("tcp") } },
+                            label = { Text("🔒 TCP") },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        FilterChip(
+                            selected = turnTransportMode == "mixed",
+                            onClick = { scope.launch { settingsStore.saveTurnTransportMode("mixed") } },
+                            label = { Text("🔀 Смеш.") },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp)
                         )

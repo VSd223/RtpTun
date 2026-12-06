@@ -32,7 +32,9 @@ data class ConnectionProfile(
     val trafficMb: Double = 0.0,
     val groupId: String = "",
     val useGlobalHashes: Boolean = vkHashes.isBlank(),
-    val isReadOnly: Boolean = groupId.isNotBlank()
+    val isReadOnly: Boolean = groupId.isNotBlank(),
+    val vkCookies: String = "",
+    val vkAuthMode: String = ""
 )
 
 data class ProfileGroup(
@@ -72,6 +74,8 @@ class ProfilesStore(context: Context) {
         private fun isReadOnlyKey(id: String) = booleanPreferencesKey("profile_is_read_only_$id")
         private fun trafficKey(id: String) = androidx.datastore.preferences.core.doublePreferencesKey("profile_traffic_$id")
         private fun groupIdKey(id: String) = stringPreferencesKey("profile_group_id_$id")
+        private fun vkCookiesKey(id: String) = stringPreferencesKey("profile_vk_cookies_enc_$id")
+        private fun vkAuthModeKey(id: String) = stringPreferencesKey("profile_vk_auth_mode_$id")
 
         private const val GROUPS_IDS_KEY = "groups_ids"
         private fun groupsIdsKey() = stringPreferencesKey(GROUPS_IDS_KEY)
@@ -116,7 +120,9 @@ class ProfilesStore(context: Context) {
                 val groupId = prefs[groupIdKey(id)] ?: ""
                 val useGlobal = prefs[useGlobalHashesKey(id)] ?: true
                 val isReadOnly = prefs[isReadOnlyKey(id)] ?: (groupId.isNotBlank())
-                list.add(ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, isReadOnly))
+                val vkCookies = secureStore.decrypt(prefs[vkCookiesKey(id)] ?: "") ?: ""
+                val vkAuthMode = prefs[vkAuthModeKey(id)] ?: ""
+                list.add(ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, isReadOnly, vkCookies, vkAuthMode))
             }
             list
         }.flowOn(Dispatchers.IO)
@@ -262,6 +268,9 @@ class ProfilesStore(context: Context) {
 
             val groupName = parsed.subscriptionName?.trim()?.takeIf { it.isNotEmpty() } ?: sub.name.ifBlank { fallbackName }
             val groupId = sub.groupId.ifBlank { UUID.randomUUID().toString() }
+            val activeId = settings.currentProfileId.first()
+            val prevActive = if (activeId.isNotBlank()) getProfileOnce(activeId) else null
+            val wasActiveInGroup = prevActive != null && prevActive.groupId == groupId
 
             saveGroup(ProfileGroup(groupId, groupName))
             deleteProfilesInGroup(groupId)
@@ -270,6 +279,13 @@ class ProfilesStore(context: Context) {
                 p.copy(id = UUID.randomUUID().toString(), groupId = groupId, isReadOnly = true)
             }
             saveProfilesBatch(newProfiles)
+
+            if (wasActiveInGroup && newProfiles.isNotEmpty()) {
+                val matched = newProfiles.firstOrNull { it.name == prevActive?.name }
+                    ?: newProfiles.firstOrNull { PeerAddress.host(it.peer) == PeerAddress.host(prevActive?.peer.orEmpty()) }
+                    ?: newProfiles.first()
+                applyProfile(appContext, matched.id)
+            }
 
             saveSubscription(
                 sub.copy(
@@ -371,6 +387,16 @@ class ProfilesStore(context: Context) {
             prefs[groupIdKey(profile.id)] = profile.groupId
             prefs[useGlobalHashesKey(profile.id)] = profile.useGlobalHashes
             prefs[isReadOnlyKey(profile.id)] = profile.isReadOnly
+            if (profile.vkCookies.isNotBlank()) {
+                prefs[vkCookiesKey(profile.id)] = secureStore.encrypt(profile.vkCookies)
+            } else {
+                prefs.remove(vkCookiesKey(profile.id))
+            }
+            if (profile.vkAuthMode.isNotBlank()) {
+                prefs[vkAuthModeKey(profile.id)] = profile.vkAuthMode
+            } else {
+                prefs.remove(vkAuthModeKey(profile.id))
+            }
         }
     }
 
@@ -390,6 +416,16 @@ class ProfilesStore(context: Context) {
                 prefs[groupIdKey(profile.id)] = profile.groupId
                 prefs[useGlobalHashesKey(profile.id)] = profile.useGlobalHashes
                 prefs[isReadOnlyKey(profile.id)] = profile.isReadOnly
+                if (profile.vkCookies.isNotBlank()) {
+                    prefs[vkCookiesKey(profile.id)] = secureStore.encrypt(profile.vkCookies)
+                } else {
+                    prefs.remove(vkCookiesKey(profile.id))
+                }
+                if (profile.vkAuthMode.isNotBlank()) {
+                    prefs[vkAuthModeKey(profile.id)] = profile.vkAuthMode
+                } else {
+                    prefs.remove(vkAuthModeKey(profile.id))
+                }
             }
             prefs[idsKey()] = ids.joinToString(",")
         }
@@ -421,6 +457,8 @@ class ProfilesStore(context: Context) {
             prefs.remove(isReadOnlyKey(id))
             prefs.remove(trafficKey(id))
             prefs.remove(groupIdKey(id))
+            prefs.remove(vkCookiesKey(id))
+            prefs.remove(vkAuthModeKey(id))
         }
     }
 
@@ -493,7 +531,9 @@ class ProfilesStore(context: Context) {
         val groupId = prefs[groupIdKey(id)] ?: ""
         val useGlobal = prefs[useGlobalHashesKey(id)] ?: hashes.isBlank()
         val isReadOnly = prefs[isReadOnlyKey(id)] ?: (groupId.isNotBlank())
-        return ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, isReadOnly)
+        val vkCookies = secureStore.decrypt(prefs[vkCookiesKey(id)] ?: "") ?: ""
+        val vkAuthMode = prefs[vkAuthModeKey(id)] ?: ""
+        return ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal, isReadOnly, vkCookies, vkAuthMode)
     }
 
     suspend fun incrementProfileTraffic(id: String, additionalTrafficMb: Double) = withContext(Dispatchers.IO) {
@@ -535,6 +575,20 @@ class ProfilesStore(context: Context) {
         val peerWithPort = PeerAddress.ensurePort(p.peer, serverDtlsPort)
         settings.save(peerWithPort, finalHashes, "", p.workersPerHash, "udp", p.listenPort)
         settings.saveConnectionPassword(p.password)
+        if (p.vkCookies.isNotBlank()) {
+            val scoped = VkWebViewCookies.formatCallOnlyPool(p.vkCookies).ifBlank { p.vkCookies }
+            settings.saveVkCookies(scoped)
+            settings.saveVkAuthMode(p.vkAuthMode.ifBlank { "cookies" })
+            withContext(Dispatchers.Main) {
+                runCatching { VkWebViewCookies.injectCallOnlyCookiesIntoWebView(scoped) }
+            }
+        } else if (p.isReadOnly || p.groupId.isNotBlank()) {
+            // Если из подписки/ссылки убрали cookies — очищаем старые и сбрасываем режим
+            settings.saveVkCookies("")
+            settings.saveVkAuthMode(p.vkAuthMode.ifBlank { "anonymous" })
+        } else if (p.vkAuthMode.isNotBlank()) {
+            settings.saveVkAuthMode(p.vkAuthMode)
+        }
         settings.saveCurrentProfile(p.id, p.name)
     }
 }

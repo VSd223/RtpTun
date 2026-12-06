@@ -94,7 +94,7 @@ func WorkerGroup(
 		}
 
 		getStreamCache(credStreamID).invalidate(credStreamID)
-		if getVkAuthMode() == "account" {
+		if mode := getVkAuthMode(); mode == "account" || mode == "cookies" {
 			invalidateInjectedTurnCreds(hash)
 		}
 		u, p, urls, refreshErr := GetCreds(ctx, hash, credStreamID)
@@ -132,10 +132,15 @@ func WorkerGroup(
 	allocateTicker := time.NewTicker(allocateGateInterval)
 	defer allocateTicker.Stop()
 
+	staggerStep := 75 * time.Millisecond
+	if mode := getVkAuthMode(); mode == "cookies" || mode == "account" {
+		staggerStep = 180 * time.Millisecond
+	}
+
 	for i, wid := range workerIDs {
 		wg.Add(1)
 
-		workerDelay := time.Duration(i) * 75 * time.Millisecond
+		workerDelay := time.Duration(i) * staggerStep
 
 		go func(wid int, delay time.Duration) {
 			defer wg.Done()
@@ -214,19 +219,43 @@ func WorkerGroup(
 					}
 
 					if strings.Contains(errStr, "хеш мёртв") ||
-						strings.Contains(errStr, "FATAL_AUTH") {
-						log.Printf("[ВОРКЕР #%d] Фатальная ошибка: %s", wid, errStr)
+						strings.Contains(errStr, "FATAL_AUTH") ||
+						strings.Contains(errStrLower, "call not found") ||
+						strings.Contains(errStr, "9000") {
+						log.Printf("[ЗАЩИТА][Хеш %s…] Конфликт/сбой (%s) — изолируем только этот хеш, остальные подключения работают!", shortHash, errStr)
+						log.Printf("[ИНСТРУКЦИЯ] Замените хеш (%s…) через VK Звонки: VK → Звонки → Создать звонок → Скопируйте ссылку и вставьте в приложение.", shortHash)
 						return
 					}
 
 					attempt++
 					if isTurnQuota {
-						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана (один аккаунт VK = мало слотов), ждём: %s", wid, errStr)
+						if getVkAuthMode() == "cookies" && rotateVkCookieAccount("486 quota") {
+							log.Printf("[ВОРКЕР #%d] [TURN] Квота 486 — переключились на другой аккаунт VK, обновляем креды", wid)
+							refreshCreds("VK cookie rotation after 486")
+							quotaRetry = false
+							fastRetry = true
+						} else {
+							log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана (один аккаунт VK = мало слотов), ждём: %s", wid, errStr)
+							if attempt >= 3 {
+								log.Printf("[ЗАЩИТА][Хеш %s…] Замены аккаунта/хеша не произошло (квота 486, попытка %d) — останавливаем запуск, чтобы не использовать конфликтный хеш.", shortHash, attempt)
+								log.Printf("[ИНСТРУКЦИЯ] Используйте свой уникальный хеш для каждого устройства: VK → Звонки → Создать звонок → Вставьте новую ссылку.")
+								return
+							}
+						}
 					} else if turnAllocAttrMissing {
 						log.Printf("[ВОРКЕР #%d] [TURN] Allocate вернул неполный ответ, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshCreds("TURN Allocate attribute-not-found")
 					} else if turnCredRefreshNeeded {
+						rotated := false
+						if getVkAuthMode() == "cookies" {
+							rotated = rotateVkCookieAccount("TURN credential error")
+						}
 						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
+						if attempt >= 3 && !rotated {
+							log.Printf("[ЗАЩИТА][Хеш %s…] Замены аккаунта/хеша не произошло (%s) — останавливаем запуск.", shortHash, errStr)
+							log.Printf("[ИНСТРУКЦИЯ] Замените хеш (%s…) через VK Звонки: VK → Звонки → Создать звонок.", shortHash)
+							return
+						}
 						refreshCreds("TURN allocation error")
 					} else {
 						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
@@ -322,6 +351,21 @@ type TurnParams struct {
 	// Ростелекоме) UDP до TURN душится/дропается провайдером агрессивнее,
 	// чем TCP на тот же relay — этот флаг обходит именно это.
 	TCPTransport bool
+	// TurnTransport: "udp", "tcp" или "mixed" (чередование TCP и UDP по sessionID).
+	TurnTransport string
+}
+
+func (tp *TurnParams) useTCPForSession(sessionID int) bool {
+	switch strings.ToLower(strings.TrimSpace(tp.TurnTransport)) {
+	case "tcp":
+		return true
+	case "mixed":
+		return sessionID%2 == 0
+	case "udp":
+		return false
+	default:
+		return tp.TCPTransport
+	}
 }
 
 // Credentials — учетные данные TURN

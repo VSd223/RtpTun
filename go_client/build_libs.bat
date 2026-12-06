@@ -7,7 +7,9 @@ echo   Сборка ядра libclient.so для всех платформ
 echo ==================================================
 
 set "OUT_DIR=jniLibs"
-set "LDFLAGS=-checklinkname=0 -s -w"
+set "LDFLAGS=-checklinkname=0 -s -w -buildid="
+set "CGO_CFLAGS=-ffile-prefix-map=%CD%=. -ffile-prefix-map=%USERPROFILE%=~ -g0"
+set "CGO_LDFLAGS=-Wl,--strip-all -Wl,--build-id=none"
 set "NDK_HINT="
 set "NDK_PATH="
 
@@ -37,7 +39,7 @@ echo [1/3] Сборка arm64-v8a (Android 64-bit)...
 set GOOS=android
 set GOARCH=arm64
 set CGO_ENABLED=0
-go build -trimpath -ldflags="%LDFLAGS%" -buildmode=pie -o "%OUT_DIR%\arm64-v8a\libclient.so" .
+go build -trimpath -buildvcs=false -ldflags="%LDFLAGS%" -buildmode=pie -o "%OUT_DIR%\arm64-v8a\libclient.so" .
 if errorlevel 1 goto error
 
 echo [2/3] Сборка armeabi-v7a (ARM 32-bit)...
@@ -46,7 +48,7 @@ set GOARCH=arm
 set GOARM=7
 set CGO_ENABLED=1
 set "CC=%NDK_BIN%\clang.exe --target=armv7a-linux-androideabi21"
-go build -trimpath -ldflags="%LDFLAGS%" -buildmode=pie -o "%OUT_DIR%\armeabi-v7a\libclient.so" .
+go build -trimpath -buildvcs=false -ldflags="%LDFLAGS%" -buildmode=pie -o "%OUT_DIR%\armeabi-v7a\libclient.so" .
 if errorlevel 1 goto error
 set GOARM=
 
@@ -55,7 +57,7 @@ set GOOS=android
 set GOARCH=amd64
 set CGO_ENABLED=1
 set "CC=%NDK_BIN%\clang.exe --target=x86_64-linux-android21"
-go build -trimpath -ldflags="%LDFLAGS%" -buildmode=pie -o "%OUT_DIR%\x86_64\libclient.so" .
+go build -trimpath -buildvcs=false -ldflags="%LDFLAGS%" -buildmode=pie -o "%OUT_DIR%\x86_64\libclient.so" .
 if errorlevel 1 goto error
 
 echo.

@@ -129,9 +129,16 @@ class TunnelService : Service() {
                         val socksPassword = intent.getStringExtra("socks_password")
                             ?: store.socksPassword.first()
                         
+                        val effectiveVkAuthMode = intent.getStringExtra("vk_auth_mode")?.takeIf { it.isNotEmpty() } ?: store.vkAuthMode.first()
+                        val effectiveTurnTransport = SettingsStore.normalizeTurnTransport(
+                            intent.getStringExtra("turn_transport")?.takeIf { it.isNotEmpty() }
+                                ?: store.turnTransportMode.first()
+                        )
+                        val effectiveHashes = intent.getStringExtra("vk_hashes")?.takeIf { it.isNotEmpty() } ?: store.vkHashes.first()
+
                         val params = TunnelParams(
                             peer = peerWithPort,
-                            vkHashes = intent.getStringExtra("vk_hashes")?.takeIf { it.isNotEmpty() } ?: store.vkHashes.first(),
+                            vkHashes = effectiveHashes,
                             secondaryVkHash = intent.getStringExtra("secondary_vk_hash")?.takeIf { it.isNotEmpty() } ?: store.secondaryVkHash.first(),
                             workersPerHash = intent.getIntExtra("workers_per_hash", 0).takeIf { it > 0 } ?: store.workersPerHash.first(),
                             port = intent.getIntExtra("port", 0).takeIf { it > 0 } ?: store.listenPort.first(),
@@ -140,7 +147,8 @@ class TunnelService : Service() {
                             protocol = intent.getStringExtra("protocol")?.takeIf { it.isNotEmpty() } ?: store.protocol.first(),
                             captchaMode = sanitizeCaptchaMode(intent.getStringExtra("captcha_mode")?.takeIf { it.isNotEmpty() } ?: store.captchaMode.first()),
                             captchaSolveMethod = intent.getStringExtra("captcha_solve_method")?.takeIf { it.isNotEmpty() } ?: store.captchaSolveMethod.first(),
-                            vkAuthMode = intent.getStringExtra("vk_auth_mode")?.takeIf { it.isNotEmpty() } ?: store.vkAuthMode.first(),
+                            vkAuthMode = effectiveVkAuthMode,
+                            vkCookies = intent.getStringExtra("vk_cookies")?.takeIf { it.isNotEmpty() } ?: store.vkCookies.first(),
                             vkAnonPath = vkAnonPath,
                             goDnsArg = goDnsArg,
                             obfsMode = obfsMode,
@@ -150,7 +158,8 @@ class TunnelService : Service() {
                             socksUsername = socksUsername,
                             socksPassword = socksPassword,
                             noDtls = noDtlsEnabled,
-                            turnTcp = store.turnTcpEnabled.first(),
+                            turnTcp = effectiveTurnTransport == "tcp",
+                            turnTransport = effectiveTurnTransport,
                             detailedLogs = store.detailedLogs.first()
                         )
                         launch(Dispatchers.Main) {
@@ -198,9 +207,12 @@ class TunnelService : Service() {
                 val peerWithPort = if (basePeer.isBlank()) basePeer
                     else if (isRawTunRestore || noDtlsEnabled) PeerAddress.withPort(basePeer, effectiveServerPort)
                     else PeerAddress.ensurePort(basePeer, effectiveServerPort)
+                val bootVkAuth = store.vkAuthMode.first()
+                val bootTurnTransport = SettingsStore.normalizeTurnTransport(store.turnTransportMode.first())
+                val bootHashes = store.vkHashes.first()
                 val params = TunnelParams(
                     peer = peerWithPort,
-                    vkHashes = store.vkHashes.first(),
+                    vkHashes = bootHashes,
                     secondaryVkHash = store.secondaryVkHash.first(),
                     workersPerHash = store.workersPerHash.first(),
                     port = store.listenPort.first(),
@@ -208,7 +220,8 @@ class TunnelService : Service() {
                     connectionPassword = store.connectionPassword.first(),
                     captchaMode = sanitizeCaptchaMode(store.captchaMode.first()),
                     captchaSolveMethod = store.captchaSolveMethod.first(),
-                    vkAuthMode = store.vkAuthMode.first(),
+                    vkAuthMode = bootVkAuth,
+                    vkCookies = store.vkCookies.first(),
                     vkAnonPath = SettingsStore.normalizeVkAnonPath(store.vkAnonPath.first()),
                     goDnsArg = store.resolveGoDnsArg(),
                     obfsMode = SettingsStore.normalizeObfsMode(store.obfsMode.first()),
@@ -218,10 +231,11 @@ class TunnelService : Service() {
                     socksUsername = store.socksUsername.first(),
                     socksPassword = store.socksPassword.first(),
                     noDtls = noDtlsEnabled,
-                    turnTcp = store.turnTcpEnabled.first(),
+                    turnTcp = bootTurnTransport == "tcp",
+                    turnTransport = bootTurnTransport,
                     detailedLogs = store.detailedLogs.first()
                 )
-                if (params.peer.isNotEmpty() && params.vkHashes.isNotEmpty()) {
+                if (params.peer.isNotEmpty() && (params.vkHashes.isNotEmpty() || params.vkAuthMode.equals("teams", ignoreCase = true))) {
                     launch(Dispatchers.Main) {
                         startTunnel(params)
                     }

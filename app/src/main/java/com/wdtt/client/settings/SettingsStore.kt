@@ -29,11 +29,16 @@ class SettingsStore(context: Context) {
     companion object {
         /** Макс. потоков при входе через аккаунт VK (лимит TURN relay на звонок). */
         const val VK_ACCOUNT_MAX_WORKERS = 4
+        /** Макс. потоков в режиме VK Cookies (1 аккаунт = 1 хеш, до 8 воркеров, реком. 4). */
+        const val VK_COOKIES_MAX_WORKERS = 8
+        const val VK_COOKIES_DEFAULT_WORKERS = 4
         /** Потоков в одной группе Go-клиента (workersPerGroup). */
         const val WORKERS_PER_VK_GROUP = 9
-        const val MAX_VK_HASHES = 4
+        const val MAX_VK_HASHES = 6
+        /** VK Teams: 1 гость и свой звонок на каждые 9 воркеров, до 6 групп (54 потока). */
+        const val VK_TEAMS_MAX_WORKERS = MAX_VK_HASHES * WORKERS_PER_VK_GROUP
 
-        /** Макс. потоков: 27 на каждый хеш (1→27, 2→54, 3→81, 4→108). */
+        /** Макс. потоков: 27 на каждый хеш (1→27, 2→54, ..., 6→162). */
         fun maxAnonymousWorkers(hashCount: Int): Int {
             val n = hashCount.coerceIn(1, MAX_VK_HASHES)
             return n * WORKERS_PER_VK_GROUP * 3
@@ -91,8 +96,10 @@ class SettingsStore(context: Context) {
         private val CAPTCHA_SOLVE_METHOD = stringPreferencesKey("captcha_solve_method") // "manual" or "auto"
         private val CAPTCHA_WBV_SOLVE_METHOD = stringPreferencesKey("captcha_wbv_solve_method") // "manual" or "auto"
 
-        private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account" or "anonymous"
+        private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account", "cookies", "anonymous", "teams"
+        private val VK_COOKIES_ENCRYPTED = stringPreferencesKey("vk_cookies_encrypted")
         private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // "vkcalls" or "legacy"
+        private val TURN_TRANSPORT_MODE = stringPreferencesKey("turn_transport_mode") // "tcp", "udp", "mixed"
         private val GO_DNS_PRESET = stringPreferencesKey("go_dns_preset") // yandex/cloudflare/google/custom
         private val GO_DNS_CUSTOM = stringPreferencesKey("go_dns_custom")
         private val GO_DNS_DOH_CUSTOM = stringPreferencesKey("go_dns_doh_custom")
@@ -163,6 +170,14 @@ class SettingsStore(context: Context) {
         private val migrationReady = CompletableDeferred<Unit>()
         @Volatile
         private var migrationStarted = false
+
+        fun normalizeTurnTransport(transport: String?): String {
+            return when {
+                transport.equals("tcp", ignoreCase = true) -> "tcp"
+                transport.equals("mixed", ignoreCase = true) -> "mixed"
+                else -> "udp"
+            }
+        }
 
         /** Нормализованный путь VK для Go-клиента. */
         fun normalizeVkAnonPath(path: String?): String {
@@ -346,6 +361,11 @@ class SettingsStore(context: Context) {
     val serverRawPort: Flow<Int> = dataStore.data.map { it[SERVER_RAW_PORT] ?: 56003 }
     /** TURN-relay по TCP вместо UDP — обход UDP-душения на некоторых сетях (напр. Ростелеком). По умолчанию включено. */
     val turnTcpEnabled: Flow<Boolean> = dataStore.data.map { it[TURN_TCP_ENABLED] ?: true }
+    /** Общий транспорт TURN: "tcp" (по умолчанию), "udp" или "mixed". */
+    val turnTransportMode: Flow<String> = dataStore.data.map { prefs ->
+        val legacyDefault = if (prefs[TURN_TCP_ENABLED] ?: true) "tcp" else "udp"
+        normalizeTurnTransport(prefs[TURN_TRANSPORT_MODE] ?: legacyDefault)
+    }
     val sni: Flow<String> = dataStore.data.map { it[SNI] ?: "" }
 
     val deployIp: Flow<String> = dataStore.data.map { it[DEPLOY_IP] ?: "" }
@@ -387,6 +407,9 @@ class SettingsStore(context: Context) {
     val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
     val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
     val vkAuthMode: Flow<String> = dataStore.data.map { it[VK_AUTH_MODE] ?: "anonymous" }
+    val vkCookies: Flow<String> = dataStore.data.map {
+        readSecret(it, VK_COOKIES_ENCRYPTED)
+    }.flowOn(Dispatchers.IO)
     val vkAnonPath: Flow<String> = dataStore.data.map { it[VK_ANON_PATH] ?: "vkcalls" }
     val goDnsPreset: Flow<String> = dataStore.data.map { normalizeGoDnsPreset(it[GO_DNS_PRESET]) }
     val goDnsCustom: Flow<String> = dataStore.data.map { it[GO_DNS_CUSTOM] ?: "" }
@@ -618,7 +641,20 @@ class SettingsStore(context: Context) {
     }
 
     suspend fun saveTurnTcpEnabled(enabled: Boolean) {
-        dataStore.edit { prefs -> prefs[TURN_TCP_ENABLED] = enabled }
+        dataStore.edit { prefs ->
+            prefs[TURN_TCP_ENABLED] = enabled
+            prefs[TURN_TRANSPORT_MODE] = if (enabled) "tcp" else "udp"
+        }
+    }
+
+    suspend fun saveTurnTransportMode(transport: String) {
+        val norm = normalizeTurnTransport(transport)
+        dataStore.edit { prefs ->
+            prefs[TURN_TRANSPORT_MODE] = norm
+            if (norm == "tcp" || norm == "udp") {
+                prefs[TURN_TCP_ENABLED] = (norm == "tcp")
+            }
+        }
     }
 
     suspend fun saveNoDtlsEnabled(enabled: Boolean) {
@@ -713,9 +749,26 @@ class SettingsStore(context: Context) {
     }
 
     suspend fun saveVkAuthMode(mode: String) {
-        val normalized = if (mode.equals("anonymous", ignoreCase = true)) "anonymous" else "account"
+        val normalized = when {
+            mode.equals("anonymous", ignoreCase = true) -> "anonymous"
+            mode.equals("cookies", ignoreCase = true) -> "cookies"
+            mode.equals("teams", ignoreCase = true) -> "teams"
+            else -> "account"
+        }
         dataStore.edit { prefs ->
             prefs[VK_AUTH_MODE] = normalized
+        }
+    }
+
+    suspend fun saveVkCookies(cookies: String) {
+        val cleaned = cookies.trim()
+        val encrypted = if (cleaned.isNotEmpty()) secureStore.encrypt(cleaned) else ""
+        dataStore.edit { prefs ->
+            if (encrypted.isEmpty()) {
+                prefs.remove(VK_COOKIES_ENCRYPTED)
+            } else {
+                prefs[VK_COOKIES_ENCRYPTED] = encrypted
+            }
         }
     }
 
@@ -858,7 +911,7 @@ class SettingsStore(context: Context) {
     private fun readSecret(
         prefs: Preferences,
         encryptedKey: Preferences.Key<String>,
-        legacyKey: Preferences.Key<String>
+        legacyKey: Preferences.Key<String> = encryptedKey
     ): String {
         val encrypted = prefs[encryptedKey]
         val fromSecure = secureStore.decrypt(encrypted)

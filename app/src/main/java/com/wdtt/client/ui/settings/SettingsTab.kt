@@ -226,11 +226,19 @@ fun SettingsTabContent(
     var peerInput by rememberSaveable { mutableStateOf("") }
     var workersInput by rememberSaveable { mutableFloatStateOf(18f) }
     var showHashesDialog by rememberSaveable { mutableStateOf(false) }
+    var showSetupGuideDialog by rememberSaveable { mutableStateOf(false) }
     var autoCaptchaEnabled by rememberSaveable { mutableStateOf(true) }
     var useWVCaptcha by rememberSaveable { mutableStateOf(false) }
     var isManualMode by rememberSaveable { mutableStateOf(true) }
     var wbvManualMode by rememberSaveable { mutableStateOf(true) }
+    var vkAuthModeState by rememberSaveable { mutableStateOf("anonymous") }
     var vkAccountAuth by rememberSaveable { mutableStateOf(false) }
+    val vkCookiesMode = vkAuthModeState.equals("cookies", ignoreCase = true)
+    val vkTeamsMode = vkAuthModeState.equals("teams", ignoreCase = true)
+    val currentTurnTransport by settingsStore.turnTransportMode
+        .collectAsStateWithLifecycle(initialValue = "tcp")
+    var vkCookiesInput by rememberSaveable { mutableStateOf("") }
+    val savedVkCookies by settingsStore.vkCookies.collectAsStateWithLifecycle(initialValue = "")
     var vkAuthBusy by remember { mutableStateOf(false) }
     val vkLoggedIn by settingsStore.isVkLoggedIn.collectAsStateWithLifecycle(initialValue = false)
     var manualPortsEnabled by rememberSaveable { mutableStateOf(false) }
@@ -254,9 +262,13 @@ fun SettingsTabContent(
     }
     val filledHashCount = uniqueHashes.size
     val combinedHashes = uniqueHashes.joinToString(",")
-    val dynamicMaxWorkers = remember(filledHashCount, vkAccountAuth) {
-        if (vkAccountAuth) SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
-        else SettingsStore.maxAnonymousWorkers(filledHashCount.coerceAtLeast(1)).toFloat()
+    val dynamicMaxWorkers = remember(filledHashCount, vkAccountAuth, vkCookiesMode, vkTeamsMode) {
+        when {
+            vkTeamsMode -> SettingsStore.VK_TEAMS_MAX_WORKERS.toFloat()
+            vkCookiesMode -> SettingsStore.VK_COOKIES_MAX_WORKERS.toFloat()
+            vkAccountAuth -> SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
+            else -> SettingsStore.maxAnonymousWorkers(filledHashCount.coerceAtLeast(1)).toFloat()
+        }
     }
 
     val vkAnonPath by settingsStore.vkAnonPath.collectAsStateWithLifecycle(initialValue = "vkcalls")
@@ -282,10 +294,9 @@ fun SettingsTabContent(
 
 
 
-    val currentWorkers = if (vkAccountAuth) {
-        workersInput.coerceIn(1f, dynamicMaxWorkers)
-    } else {
-        workersInput.coerceIn(WORKERS_PER_GROUP.toFloat(), dynamicMaxWorkers)
+    val currentWorkers = when {
+        vkCookiesMode || vkAccountAuth -> workersInput.coerceIn(1f, dynamicMaxWorkers)
+        else -> workersInput.coerceIn(WORKERS_PER_GROUP.toFloat(), dynamicMaxWorkers)
     }
 
     val hashErrors = remember(currentHashesRaw) {
@@ -356,7 +367,14 @@ fun SettingsTabContent(
         useWVCaptcha = captchaMode != "rjs"
         wbvManualMode = wbvCaptchaMethod != "auto"
         isManualMode = if (captchaMode == "wv") wbvManualMode else captchaMethod != "auto"
-        vkAccountAuth = !vkAuthMode.equals("anonymous", ignoreCase = true)
+        vkAuthModeState = when {
+            vkAuthMode.equals("cookies", ignoreCase = true) -> "cookies"
+            vkAuthMode.equals("teams", ignoreCase = true) -> "teams"
+            vkAuthMode.equals("account", ignoreCase = true) -> "account"
+            else -> "anonymous"
+        }
+        vkAccountAuth = vkAuthModeState == "account"
+        vkCookiesInput = settingsStore.vkCookies.first()
         goDnsCustomInput = settingsStore.goDnsCustom.first()
         goDnsDohCustomInput = settingsStore.goDnsDohCustom.first().ifBlank {
             val legacy = settingsStore.goDnsCustom.first()
@@ -378,7 +396,13 @@ fun SettingsTabContent(
         }
     }
 
-    LaunchedEffect(currentProfileId, savedPeer, savedWorkers, savedListenPort, vkAccountAuth, combinedHashes) {
+    LaunchedEffect(savedVkCookies) {
+        if (vkCookiesInput.isBlank() && savedVkCookies.isNotBlank()) {
+            vkCookiesInput = savedVkCookies
+        }
+    }
+
+    LaunchedEffect(currentProfileId, savedPeer, savedWorkers, savedListenPort, vkAuthModeState, combinedHashes) {
         if (currentProfileId.isBlank()) return@LaunchedEffect
         if (savedPeer.isNotBlank()) {
             peerInput = PeerAddress.host(savedPeer)
@@ -387,13 +411,20 @@ fun SettingsTabContent(
             }
         }
         portInput = savedListenPort.toString()
-        val hashesCount = combinedHashes.split(",").filter { it.isNotBlank() }.size.coerceAtLeast(1)
-        val maxW = if (vkAccountAuth) {
-            SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
+        if (vkCookiesMode) {
+            val coerced = savedWorkers.coerceIn(1, SettingsStore.VK_COOKIES_MAX_WORKERS)
+            workersInput = (if (savedWorkers > SettingsStore.VK_COOKIES_MAX_WORKERS) SettingsStore.VK_COOKIES_DEFAULT_WORKERS else coerced).toFloat()
+        } else if (vkTeamsMode) {
+            workersInput = roundToGroup(savedWorkers.toFloat(), SettingsStore.VK_TEAMS_MAX_WORKERS.toFloat(), false)
         } else {
-            SettingsStore.maxAnonymousWorkers(hashesCount).toFloat()
+            val hashesCount = combinedHashes.split(",").filter { it.isNotBlank() }.size.coerceAtLeast(1)
+            val maxW = if (vkAccountAuth) {
+                SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
+            } else {
+                SettingsStore.maxAnonymousWorkers(hashesCount).toFloat()
+            }
+            workersInput = roundToGroup(savedWorkers.toFloat(), maxW, vkAccountAuth)
         }
-        workersInput = roundToGroup(savedWorkers.toFloat(), maxW, vkAccountAuth)
     }
 
     LaunchedEffect(savedManualPortsEnabled) {
@@ -428,7 +459,12 @@ fun SettingsTabContent(
             val hashesList = hashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
             val hashesCount = hashesList.size.coerceAtLeast(1)
             val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-            val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
+            val finalWorkers = when {
+                vkTeamsMode -> workersInput.toInt().coerceIn(9, SettingsStore.VK_TEAMS_MAX_WORKERS)
+                vkCookiesMode -> workersInput.toInt().coerceIn(1, SettingsStore.VK_COOKIES_MAX_WORKERS)
+                vkAccountAuth -> workersInput.toInt().coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
+                else -> workersInput.toInt().coerceIn(9, maxW)
+            }
             val host = PeerAddress.host(peerInput.trim())
             settingsStore.save(
                 host, hashes, "",
@@ -446,7 +482,12 @@ fun SettingsTabContent(
             val hashesList = combinedHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
             val hashesCount = hashesList.size.coerceAtLeast(1)
             val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-            val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
+            val finalWorkers = when {
+                vkTeamsMode -> workersInput.toInt().coerceIn(9, SettingsStore.VK_TEAMS_MAX_WORKERS)
+                vkCookiesMode -> workersInput.toInt().coerceIn(1, SettingsStore.VK_COOKIES_MAX_WORKERS)
+                vkAccountAuth -> workersInput.toInt().coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
+                else -> workersInput.toInt().coerceIn(9, maxW)
+            }
             val host = PeerAddress.host(peerInput.trim())
             settingsStore.save(
                 host, combinedHashes, "",
@@ -458,11 +499,11 @@ fun SettingsTabContent(
     val scrollState = rememberScrollState()
 
     val isPeerValid = peerInput.isNotBlank()
-    val isHashesValid = combinedHashes.isNotBlank()
+    val isHashesValid = vkTeamsMode || combinedHashes.isNotBlank()
     val socksAuthValid = connectionMode != SettingsStore.CONNECTION_MODE_SOCKS || !socksAuthEnabled ||
             (socksUsernameInput.isNotBlank() && socksPasswordInput.isNotBlank())
     val isValid = isPeerValid && isHashesValid && savedConnectionPassword.isNotBlank() &&
-            !hasInputHashErrors && socksAuthValid
+            (vkTeamsMode || !hasInputHashErrors) && socksAuthValid
     val effectiveServerDtlsPort = if (manualPortsEnabled) serverDtlsPortInput.toIntOrNull()?.coerceIn(1, 65535) ?: 56000 else 56000
     val effectiveLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
     fun startTunnelService() {
@@ -471,7 +512,12 @@ fun SettingsTabContent(
         val hashesList = combinedHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
         val hashesCount = hashesList.size.coerceAtLeast(1)
         val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-        val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
+        val finalWorkers = when {
+            vkTeamsMode -> workersInput.toInt().coerceIn(9, SettingsStore.VK_TEAMS_MAX_WORKERS)
+            vkCookiesMode -> workersInput.toInt().coerceIn(1, SettingsStore.VK_COOKIES_MAX_WORKERS)
+            vkAccountAuth -> workersInput.toInt().coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
+            else -> workersInput.toInt().coerceIn(9, maxW)
+        }
         val host = PeerAddress.host(peerInput.trim())
         val peerForTunnel = PeerAddress.ensurePort(host, effectiveServerDtlsPort)
         saveJob?.cancel()
@@ -485,6 +531,8 @@ fun SettingsTabContent(
             settingsStore.saveCaptchaMode(effectiveCaptchaMode)
             settingsStore.saveCaptchaSolveMethod(effectiveCaptchaSolveMethod)
             settingsStore.saveVkAnonPath(effectiveVkAnonPath)
+            settingsStore.saveVkAuthMode(vkAuthModeState)
+            settingsStore.saveVkCookies(vkCookiesInput)
             val effectiveGoDns = settingsStore.resolveGoDnsArg()
             val intent = Intent(context, TunnelService::class.java).apply {
                 action = "START"
@@ -497,8 +545,10 @@ fun SettingsTabContent(
                 putExtra("connection_password", savedConnectionPassword)
                 putExtra("captcha_mode", effectiveCaptchaMode)
                 putExtra("captcha_solve_method", effectiveCaptchaSolveMethod)
-                putExtra("vk_auth_mode", if (vkAccountAuth) "account" else "anonymous")
+                putExtra("vk_auth_mode", vkAuthModeState)
+                putExtra("vk_cookies", vkCookiesInput)
                 putExtra("vk_anon_path", effectiveVkAnonPath)
+                putExtra("turn_transport", currentTurnTransport)
                 putExtra("go_dns_arg", effectiveGoDns)
                 putExtra("obfs_mode", obfsMode)
                 putExtra("connection_mode", connectionMode)
@@ -597,6 +647,69 @@ fun SettingsTabContent(
                 portInput = local
             },
             onDismiss = { showSecretsDialog = false }
+        )
+    }
+
+    if (showSetupGuideDialog) {
+        AlertDialog(
+            onDismissRequest = { showSetupGuideDialog = false },
+            icon = {
+                Icon(
+                    Icons.Default.FolderOpen,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = {
+                Text(
+                    "Как подключиться",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Профиль или конфигурация ещё не добавлены. Чтобы начать работу:",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("1. Перейдите во вкладку «Профили»", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                            Text("2. Нажмите «Импорт подписки» или «+»", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                            Text("3. Вставьте ссылку на подписку или конфиг (ключ)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                            Text("4. Выберите добавленный сервер и нажмите кнопку подключения", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Text(
+                        "Поддерживаются обычные ссылки подписки, отдельные ссылки для VK Teams и ключи конфигурации.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSetupGuideDialog = false
+                        onOpenProfiles()
+                    }
+                ) {
+                    Text("Перейти в Профили")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSetupGuideDialog = false }) {
+                    Text("Закрыть")
+                }
+            }
         )
     }
 
@@ -1470,24 +1583,35 @@ fun SettingsTabContent(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 FilterChip(
-                                    selected = turnTcpEnabled,
+                                    selected = currentTurnTransport == "tcp",
                                     onClick = {
                                         if (!tunnelRunning) {
-                                            scope.launch { settingsStore.saveTurnTcpEnabled(true) }
+                                            scope.launch { settingsStore.saveTurnTransportMode("tcp") }
                                         }
                                     },
-                                    label = { Text("TCP") },
+                                    label = { Text("TCP", maxLines = 1, softWrap = false) },
                                     enabled = !tunnelRunning,
                                     modifier = Modifier.weight(1f)
                                 )
                                 FilterChip(
-                                    selected = !turnTcpEnabled,
+                                    selected = currentTurnTransport == "udp",
                                     onClick = {
                                         if (!tunnelRunning) {
-                                            scope.launch { settingsStore.saveTurnTcpEnabled(false) }
+                                            scope.launch { settingsStore.saveTurnTransportMode("udp") }
                                         }
                                     },
-                                    label = { Text("UDP") },
+                                    label = { Text("UDP", maxLines = 1, softWrap = false) },
+                                    enabled = !tunnelRunning,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilterChip(
+                                    selected = currentTurnTransport == "mixed",
+                                    onClick = {
+                                        if (!tunnelRunning) {
+                                            scope.launch { settingsStore.saveTurnTransportMode("mixed") }
+                                        }
+                                    },
+                                    label = { Text("Смеш.", maxLines = 1, softWrap = false) },
                                     enabled = !tunnelRunning,
                                     modifier = Modifier.weight(1f)
                                 )
@@ -1886,8 +2010,8 @@ fun SettingsTabContent(
                     ) {
                         Icon(Icons.Default.FolderOpen, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Нет серверов", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                            Text("Добавьте профиль во вкладке «Профили»", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Нет активного конфига", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            Text("Зайдите в «Профили» и вставьте ссылку на подписку или конфиг", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Icon(Icons.Default.ChevronRight, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
                     }
@@ -1897,7 +2021,12 @@ fun SettingsTabContent(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
 
             // ═══ МОЩНОСТЬ ВОРКЕРОВ (СЛАЙДЕР СВЕРХУ) ═══
-            val maxWorkersForHashes = (filledHashCount * 27).coerceIn(27, 108)
+            val maxWorkersForHashes = when {
+                vkTeamsMode -> SettingsStore.VK_TEAMS_MAX_WORKERS
+                vkCookiesMode -> SettingsStore.VK_COOKIES_MAX_WORKERS
+                vkAccountAuth -> SettingsStore.VK_ACCOUNT_MAX_WORKERS
+                else -> SettingsStore.maxAnonymousWorkers(filledHashCount.coerceAtLeast(1))
+            }
             val currentWorkersVal = workersInput.coerceIn(1f, maxWorkersForHashes.toFloat())
 
             Row(
@@ -1905,19 +2034,36 @@ fun SettingsTabContent(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Text("⚡ Мощность воркеров", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text("Макс. $maxWorkersForHashes потоков ($filledHashCount/4 хеш)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        when {
+                            vkTeamsMode -> "VK Teams • до ${SettingsStore.VK_TEAMS_MAX_WORKERS} потоков (6 групп по 9)"
+                            vkCookiesMode -> "1 аккаунт • 1 хеш • до 8 потоков (рек. 4)"
+                            else -> "Макс. $maxWorkersForHashes потоков ($filledHashCount/${SettingsStore.MAX_VK_HASHES} хеш)"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                 ) {
+                    val wCount = currentWorkersVal.roundToInt()
+                    val wWord = when {
+                        wCount % 100 in 11..14 -> "потоков"
+                        wCount % 10 == 1 -> "поток"
+                        wCount % 10 in 2..4 -> "потока"
+                        else -> "потоков"
+                    }
                     Text(
-                        text = "${currentWorkersVal.roundToInt()} потоков",
+                        text = "$wCount $wWord",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
@@ -1940,7 +2086,13 @@ fun SettingsTabContent(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf(9, 18, 27, 36, 54, 81, 108).filter { it <= maxWorkersForHashes }.forEach { preset ->
+                val presets = when {
+                    vkTeamsMode -> listOf(9, 18, 27, 36, 45, 54)
+                    vkCookiesMode -> listOf(1, 2, 4, 6, 8)
+                    else -> listOf(9, 18, 27, 36, 54, 81, 108, 135, 162)
+                }
+                presets.filter { it <= maxWorkersForHashes }.forEach { preset ->
+                    val labelText = if (vkCookiesMode && preset == SettingsStore.VK_COOKIES_DEFAULT_WORKERS) "4 (рек.)" else "$preset"
                     FilterChip(
                         selected = currentWorkersVal.roundToInt() == preset,
                         onClick = {
@@ -1949,9 +2101,798 @@ fun SettingsTabContent(
                                 scheduleSave()
                             }
                         },
-                        label = { Text("$preset", style = MaterialTheme.typography.labelSmall) },
+                        label = {
+                            Text(
+                                labelText,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        },
                         enabled = !tunnelRunning
                     )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+
+            // ═══ АВТОРИЗАЦИЯ VK (COOKIES ТОЛЬКО ДЛЯ ЗВОНКОВ) ═══
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "🔑 Авторизация VK (для звонков)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ProtocolChip(
+                        label = "Анонимно",
+                        selected = vkAuthModeState == "anonymous",
+                        enabled = !tunnelRunning,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        vkAuthModeState = "anonymous"
+                        vkAccountAuth = false
+                        scope.launch { settingsStore.saveVkAuthMode("anonymous") }
+                    }
+                    ProtocolChip(
+                        label = "Cookies VK",
+                        selected = vkAuthModeState == "cookies",
+                        enabled = !tunnelRunning,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        vkAuthModeState = "cookies"
+                        vkAccountAuth = false
+                        workersInput = SettingsStore.VK_COOKIES_DEFAULT_WORKERS.toFloat()
+                        scope.launch { settingsStore.saveVkAuthMode("cookies") }
+                        scheduleSave()
+                    }
+                    ProtocolChip(
+                        label = "VK Teams",
+                        selected = vkAuthModeState == "teams",
+                        enabled = !tunnelRunning,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        vkAuthModeState = "teams"
+                        vkAccountAuth = false
+                        workersInput = roundToGroup(workersInput, SettingsStore.VK_TEAMS_MAX_WORKERS.toFloat(), false)
+                        scope.launch { settingsStore.saveVkAuthMode("teams") }
+                        scheduleSave()
+                    }
+                }
+
+                if (vkTeamsMode) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "VK Teams (без аккаунта и хешей)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                "Клиент сам регистрирует гостя и создаёт звонки в VK Teams (1 звонок на каждые 9 потоков, до 54 потоков). Хеши, cookies и капча не требуются.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+
+
+                if (vkCookiesMode) {
+                    val primaryHashFromStore = uniqueHashes.firstOrNull().orEmpty()
+                    var singleHashInput by rememberSaveable { mutableStateOf(primaryHashFromStore) }
+                    var hashSaveJob by remember { mutableStateOf<Job?>(null) }
+                    LaunchedEffect(primaryHashFromStore) {
+                        if (hashSaveJob?.isActive != true && singleHashInput != primaryHashFromStore) {
+                            singleHashInput = primaryHashFromStore
+                        }
+                    }
+
+                    val accountCount = remember(vkCookiesInput) {
+                        com.wdtt.client.VkWebViewCookies.countCallAccounts(vkCookiesInput)
+                    }
+                    val hasSession = remember(vkCookiesInput) {
+                        com.wdtt.client.VkWebViewCookies.hasCallSession(vkCookiesInput)
+                    }
+                    var cookiesSaveJob by remember { mutableStateOf<Job?>(null) }
+                    var isCheckingCookies by remember { mutableStateOf(false) }
+                    var cookieCheckResults by remember {
+                        mutableStateOf<List<com.wdtt.client.VkWebViewCookies.AccountCheckResult>>(emptyList())
+                    }
+                    val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
+
+                    val cookieFilePicker = androidx.activity.compose.rememberLauncherForActivityResult(
+                        contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+                    ) { uri ->
+                        if (uri != null) {
+                            scope.launch {
+                                val rawText = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                                    }.getOrNull().orEmpty()
+                                }.trim()
+                                if (rawText.isBlank()) {
+                                    Toast.makeText(context, "Файл пустой или не читается", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    val scoped = com.wdtt.client.VkWebViewCookies.formatCallOnlyPool(rawText)
+                                    val toSave = scoped.ifBlank { rawText }
+                                    vkCookiesInput = toSave
+                                    cookieCheckResults = emptyList()
+                                    settingsStore.saveVkCookies(toSave)
+                                    withContext(Dispatchers.IO) {
+                                        com.wdtt.client.VkWebViewCookies.injectCallOnlyCookiesIntoWebView(toSave)
+                                    }
+                                    val accs = com.wdtt.client.VkWebViewCookies.countCallAccounts(toSave)
+                                    Toast.makeText(
+                                        context,
+                                        if (accs > 1) "Загружено аккаунтов: $accs" else "Cookies загружены",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+
+                    var vkCookiesExpanded by rememberSaveable { mutableStateOf(!hasSession || primaryHashFromStore.isBlank()) }
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { vkCookiesExpanded = !vkCookiesExpanded }
+                                    .padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(9.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                when {
+                                                    hasSession && primaryHashFromStore.isNotBlank() -> Color(0xFF00E676)
+                                                    hasSession || accountCount > 0 -> MaterialTheme.colorScheme.tertiary
+                                                    else -> MaterialTheme.colorScheme.outline
+                                                }
+                                            )
+                                    )
+                                    Column {
+                                        Text(
+                                            "Хеш и Cookies VK",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            if (accountCount > 1) "Пул: $accountCount акк. • 1 хеш"
+                                            else if (primaryHashFromStore.isNotBlank()) "1 хеш задан • нажмите, чтобы ${if (vkCookiesExpanded) "скрыть" else "раскрыть"}"
+                                            else "1 хеш • нажмите, чтобы ${if (vkCookiesExpanded) "скрыть" else "раскрыть"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = when {
+                                            hasSession -> MaterialTheme.colorScheme.primaryContainer
+                                            accountCount > 0 -> MaterialTheme.colorScheme.tertiaryContainer
+                                            else -> MaterialTheme.colorScheme.surfaceVariant
+                                        }
+                                    ) {
+                                        Text(
+                                            text = when {
+                                                hasSession && accountCount > 1 -> "✓ Пул ($accountCount)"
+                                                hasSession -> "✓ Сессия OK"
+                                                accountCount > 0 -> "! Нет sid"
+                                                else -> "Нет кук"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            color = when {
+                                                hasSession -> MaterialTheme.colorScheme.onPrimaryContainer
+                                                accountCount > 0 -> MaterialTheme.colorScheme.onTertiaryContainer
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    Text(
+
+                                        text = if (vkCookiesExpanded) "▲" else "▼",
+
+                                        style = MaterialTheme.typography.labelMedium,
+
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+
+                                    )
+
+                                }
+                            }
+
+                            androidx.compose.animation.AnimatedVisibility(visible = vkCookiesExpanded) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+
+
+                            // 1. Поле для 1 хеша VK
+                            OutlinedTextField(
+                                value = singleHashInput,
+                                onValueChange = { raw ->
+                                    val cleaned = stripVkUrlStatic(raw.filter { c -> !c.isWhitespace() })
+                                    singleHashInput = cleaned
+                                    hashSaveJob?.cancel()
+                                    hashSaveJob = scope.launch {
+                                        delay(300)
+                                        val merged = normalizeHashes(
+                                            cleaned,
+                                            uniqueHashes.getOrElse(1) { "" },
+                                            uniqueHashes.getOrElse(2) { "" },
+                                            uniqueHashes.getOrElse(3) { "" }
+                                        )
+                                        val currentProfileIdStr = settingsStore.currentProfileId.first()
+                                        val currentProfile = profiles.firstOrNull { it.id == currentProfileIdStr }
+                                        if (currentProfileIdStr.isEmpty() || (currentProfile != null && currentProfile.useGlobalHashes)) {
+                                            settingsStore.saveGlobalVkHashes(merged)
+                                        }
+                                        saveTunnelSettingsNow(merged)
+                                    }
+                                },
+                                label = { Text("VK Хеш звонка (1 хеш)", maxLines = 1) },
+                                placeholder = { Text("Ссылка или хеш звонка VK", maxLines = 1) },
+                                singleLine = true,
+                                enabled = !tunnelRunning,
+                                trailingIcon = if (singleHashInput.isNotBlank() && !tunnelRunning) {
+                                    {
+                                        IconButton(onClick = {
+                                            singleHashInput = ""
+                                            hashSaveJob?.cancel()
+                                            hashSaveJob = scope.launch {
+                                                val merged = normalizeHashes(
+                                                    "",
+                                                    uniqueHashes.getOrElse(1) { "" },
+                                                    uniqueHashes.getOrElse(2) { "" },
+                                                    uniqueHashes.getOrElse(3) { "" }
+                                                )
+                                                settingsStore.saveGlobalVkHashes(merged)
+                                                saveTunnelSettingsNow(merged)
+                                            }
+                                        }) {
+                                            Icon(Icons.Default.Close, contentDescription = "Очистить хеш", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                } else null,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+
+                            val activeProfForCookies = profiles.find { it.id == currentProfileId }
+                            val cookiesProtected = activeProfForCookies != null &&
+                                (activeProfForCookies.isReadOnly || activeProfForCookies.groupId.isNotBlank())
+
+                            if (cookiesProtected) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Lock,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            "VK Cookies скрыты и защищены профилем",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
+                                }
+                            } else {
+                                // 2. До 4 групп/аккаунтов VK Cookies прямо под хешем
+                                val parsedSlots = remember(vkCookiesInput) {
+                                    val entries = com.wdtt.client.VkWebViewCookies.splitAccountEntries(vkCookiesInput)
+                                    List(4) { idx -> entries.getOrElse(idx) { "" } }
+                                }
+                                var visibleCookieSlots by rememberSaveable {
+                                    mutableIntStateOf(
+                                        com.wdtt.client.VkWebViewCookies.splitAccountEntries(vkCookiesInput).size.coerceIn(1, 4)
+                                    )
+                                }
+                                var targetSlotForFile by remember { mutableIntStateOf(0) }
+                                val duplicateCookies = remember(parsedSlots) {
+                                    val nonEmpty = parsedSlots.filter { it.isNotBlank() }
+                                    nonEmpty.size != nonEmpty.distinct().size
+                                }
+
+                                val slotFilePicker = androidx.activity.compose.rememberLauncherForActivityResult(
+                                    contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+                                ) { uri ->
+                                    if (uri != null) {
+                                        scope.launch {
+                                            val rawText = withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                                                }.getOrNull().orEmpty()
+                                            }.trim()
+                                            if (rawText.isBlank()) {
+                                                Toast.makeText(context, "Файл пустой или не читается", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                val fileEntries = com.wdtt.client.VkWebViewCookies.splitAccountEntries(rawText)
+                                                val toSave = if (fileEntries.size > 1) {
+                                                    val pool = com.wdtt.client.VkWebViewCookies.formatCallOnlyPool(rawText)
+                                                    visibleCookieSlots = fileEntries.size.coerceIn(1, 4)
+                                                    pool
+                                                } else {
+                                                    val single = com.wdtt.client.VkWebViewCookies.formatCallOnlyHeader(rawText).ifBlank { rawText }
+                                                    val updated = parsedSlots.toMutableList()
+                                                    updated[targetSlotForFile] = single
+                                                    updated.filter { it.isNotBlank() }.joinToString("\n")
+                                                }
+                                                vkCookiesInput = toSave
+                                                cookieCheckResults = emptyList()
+                                                settingsStore.saveVkCookies(toSave)
+                                                withContext(Dispatchers.IO) {
+                                                    com.wdtt.client.VkWebViewCookies.injectCallOnlyCookiesIntoWebView(toSave)
+                                                }
+                                                Toast.makeText(context, "Cookies загружены", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (duplicateCookies) {
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                                    ) {
+                                        Text(
+                                            "⚠️ Обнаружены одинаковые cookies в нескольких слотах!",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+
+                                var editorSlotIdx by rememberSaveable { mutableStateOf<Int?>(null) }
+
+                                val activeEditorSlot = editorSlotIdx
+                                if (activeEditorSlot != null && activeEditorSlot in 0 until 4 && !cookiesProtected) {
+                                    var draftCookies by remember(activeEditorSlot) {
+                                        mutableStateOf(parsedSlots.getOrElse(activeEditorSlot) { "" })
+                                    }
+                                    val draftCount = remember(draftCookies) {
+                                        com.wdtt.client.VkWebViewCookies.filterCallOnlyCookies(draftCookies).size
+                                    }
+                                    val draftHasSid = remember(draftCookies) {
+                                        com.wdtt.client.VkWebViewCookies.hasCallSession(draftCookies)
+                                    }
+
+                                    Dialog(
+                                        onDismissRequest = { editorSlotIdx = null },
+                                        properties = DialogProperties(usePlatformDefaultWidth = false)
+                                    ) {
+                                        Surface(
+                                            modifier = Modifier
+                                                .fillMaxWidth(0.94f)
+                                                .padding(vertical = 24.dp),
+                                            shape = RoundedCornerShape(20.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            tonalElevation = 8.dp
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(18.dp),
+                                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            "Редактор VK Cookies — Аккаунт #${activeEditorSlot + 1}",
+                                                            style = MaterialTheme.typography.titleMedium,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                        Text(
+                                                            if (draftHasSid) "✓ Сессия OK ($draftCount кук для звонков)"
+                                                            else if (draftCount > 0) "⚠️ Нет remixsid ($draftCount кук)"
+                                                            else "Вставьте cookies или загрузите из файла",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = if (draftHasSid) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                    IconButton(onClick = { editorSlotIdx = null }) {
+                                                        Icon(Icons.Default.Close, contentDescription = "Закрыть")
+                                                    }
+                                                }
+
+                                                OutlinedTextField(
+                                                    value = draftCookies,
+                                                    onValueChange = { draftCookies = it },
+                                                    label = { Text("VK Cookies (личный конфиг)") },
+                                                    placeholder = { Text("remixsid=...; remixnsid=...; ...") },
+                                                    enabled = !tunnelRunning,
+                                                    minLines = 6,
+                                                    maxLines = 12,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    shape = RoundedCornerShape(12.dp)
+                                                )
+
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            targetSlotForFile = activeEditorSlot
+                                                            editorSlotIdx = null
+                                                            slotFilePicker.launch(arrayOf("text/*", "application/json", "*/*"))
+                                                        },
+                                                        enabled = !tunnelRunning,
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text("Файл", maxLines = 1, softWrap = false)
+                                                    }
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            val clip = clipboardManager.getText()?.text?.trim().orEmpty()
+                                                            if (clip.isNotEmpty()) {
+                                                                val entries = com.wdtt.client.VkWebViewCookies.splitAccountEntries(clip)
+                                                                draftCookies = if (entries.size == 1) {
+                                                                    com.wdtt.client.VkWebViewCookies.formatCallOnlyHeader(clip).ifBlank { clip }
+                                                                } else {
+                                                                    clip
+                                                                }
+                                                            } else {
+                                                                Toast.makeText(context, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
+                                                            }
+                                                        },
+                                                        enabled = !tunnelRunning,
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text("Вставить", maxLines = 1, softWrap = false)
+                                                    }
+                                                    if (draftCookies.isNotBlank()) {
+                                                        OutlinedButton(
+                                                            onClick = { draftCookies = "" },
+                                                            enabled = !tunnelRunning,
+                                                            shape = RoundedCornerShape(10.dp)
+                                                        ) {
+                                                            Text("Очист.", color = MaterialTheme.colorScheme.error, maxLines = 1, softWrap = false)
+                                                        }
+                                                    }
+                                                }
+
+                                                Button(
+                                                    onClick = {
+                                                        val entries = com.wdtt.client.VkWebViewCookies.splitAccountEntries(draftCookies)
+                                                        val mergedPool = if (entries.size > 1) {
+                                                            visibleCookieSlots = entries.size.coerceIn(1, 4)
+                                                            com.wdtt.client.VkWebViewCookies.formatCallOnlyPool(draftCookies)
+                                                        } else {
+                                                            val single = com.wdtt.client.VkWebViewCookies.formatCallOnlyHeader(draftCookies)
+                                                                .ifBlank { draftCookies.replace("\n", " ").trim() }
+                                                            val updated = parsedSlots.toMutableList()
+                                                            updated[activeEditorSlot] = single
+                                                            updated.filter { it.isNotBlank() }.joinToString("\n")
+                                                        }
+                                                        vkCookiesInput = mergedPool
+                                                        cookieCheckResults = emptyList()
+                                                        scope.launch {
+                                                            settingsStore.saveVkCookies(mergedPool)
+                                                            withContext(Dispatchers.IO) {
+                                                                com.wdtt.client.VkWebViewCookies.injectCallOnlyCookiesIntoWebView(mergedPool)
+                                                            }
+                                                        }
+                                                        editorSlotIdx = null
+                                                    },
+                                                    enabled = !tunnelRunning,
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                                                ) {
+                                                    Text("Сохранить и закрыть", fontWeight = FontWeight.SemiBold)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                for (slotIdx in 0 until visibleCookieSlots) {
+                                    val slotCookieVal = parsedSlots[slotIdx]
+                                    val slotCookieCount = remember(slotCookieVal) {
+                                        com.wdtt.client.VkWebViewCookies.filterCallOnlyCookies(slotCookieVal).size
+                                    }
+                                    val slotHasSid = remember(slotCookieVal) {
+                                        com.wdtt.client.VkWebViewCookies.hasCallSession(slotCookieVal)
+                                    }
+
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Surface(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .clickable(enabled = !tunnelRunning) { editorSlotIdx = slotIdx },
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            when {
+                                                                slotHasSid -> Color(0xFF00E676)
+                                                                slotCookieVal.isNotBlank() -> MaterialTheme.colorScheme.tertiary
+                                                                else -> MaterialTheme.colorScheme.outline
+                                                            }
+                                                        )
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        "Аккаунт #${slotIdx + 1} (личный конфиг)",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1
+                                                    )
+                                                    Text(
+                                                        if (slotCookieVal.isNotBlank()) "🔒 $slotCookieCount кук • нажмите для редактора"
+                                                        else "Пусто • нажмите, чтобы вставить cookies",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = MaterialTheme.colorScheme.primaryContainer
+                                                ) {
+                                                    Text(
+                                                        if (slotCookieVal.isNotBlank()) "👁 Редактор" else "+ Ввести",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    )
+                                                }
+                                                if ((slotCookieVal.isNotBlank() || slotIdx > 0) && !tunnelRunning) {
+                                                    IconButton(
+                                                        onClick = {
+                                                            val updated = parsedSlots.toMutableList()
+                                                            updated[slotIdx] = ""
+                                                            val mergedPool = updated.filter { it.isNotBlank() }.joinToString("\n")
+                                                            vkCookiesInput = mergedPool
+                                                            cookieCheckResults = emptyList()
+                                                            if (slotIdx > 0 && visibleCookieSlots > 1) {
+                                                                visibleCookieSlots = (visibleCookieSlots - 1).coerceAtLeast(1)
+                                                            }
+                                                            scope.launch { settingsStore.saveVkCookies(mergedPool) }
+                                                        },
+                                                        modifier = Modifier.size(28.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.Close, contentDescription = "Удалить слот", modifier = Modifier.size(16.dp))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    targetSlotForFile = slotIdx
+                                                    slotFilePicker.launch(arrayOf("text/*", "application/json", "*/*"))
+                                                },
+                                                enabled = !tunnelRunning,
+                                                shape = RoundedCornerShape(8.dp),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Файл #${slotIdx + 1}", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val clip = clipboardManager.getText()?.text?.trim().orEmpty()
+                                                    if (clip.isNotEmpty()) {
+                                                        val entries = com.wdtt.client.VkWebViewCookies.splitAccountEntries(clip)
+                                                        val mergedPool = if (entries.size > 1) {
+                                                            visibleCookieSlots = entries.size.coerceIn(1, 4)
+                                                            com.wdtt.client.VkWebViewCookies.formatCallOnlyPool(clip)
+                                                        } else {
+                                                            val single = com.wdtt.client.VkWebViewCookies.formatCallOnlyHeader(clip).ifBlank { clip }
+                                                            val updated = parsedSlots.toMutableList()
+                                                            updated[slotIdx] = single
+                                                            updated.filter { it.isNotBlank() }.joinToString("\n")
+                                                        }
+                                                        vkCookiesInput = mergedPool
+                                                        cookieCheckResults = emptyList()
+                                                        scope.launch {
+                                                            settingsStore.saveVkCookies(mergedPool)
+                                                            withContext(Dispatchers.IO) {
+                                                                com.wdtt.client.VkWebViewCookies.injectCallOnlyCookiesIntoWebView(mergedPool)
+                                                            }
+                                                        }
+                                                        Toast.makeText(context, "Cookies вставлены", Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        Toast.makeText(context, "Буфер обмена пуст", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                },
+                                                enabled = !tunnelRunning,
+                                                shape = RoundedCornerShape(8.dp),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Вставить", style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (visibleCookieSlots < 4 && !tunnelRunning) {
+                                    OutlinedButton(
+                                        onClick = { visibleCookieSlots = (visibleCookieSlots + 1).coerceAtMost(4) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            "+ Добавить группу cookies (${visibleCookieSlots}/4)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+
+                                // 3. Кнопки проверки и смены аккаунта
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (!isCheckingCookies && vkCookiesInput.isNotBlank()) {
+                                                isCheckingCookies = true
+                                                scope.launch {
+                                                    val res = com.wdtt.client.VkWebViewCookies.checkAccountsStatus(vkCookiesInput)
+                                                    cookieCheckResults = res
+                                                    isCheckingCookies = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !isCheckingCookies && vkCookiesInput.isNotBlank(),
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        if (isCheckingCookies) {
+                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Icon(Icons.Default.Verified, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        }
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            if (isCheckingCookies) "…" else "Проверить",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                    if (accountCount > 1) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (com.wdtt.client.VkWebViewCookies.poolSize() <= 1) {
+                                                    com.wdtt.client.VkWebViewCookies.initPool(vkCookiesInput)
+                                                }
+                                                val nextAcc = com.wdtt.client.VkWebViewCookies.markCurrentFailedAndRotate()
+                                                if (nextAcc != null) {
+                                                    val nextIdx = com.wdtt.client.VkWebViewCookies.currentPoolIndex() + 1
+                                                    Toast.makeText(context, "Переключено на аккаунт #$nextIdx", Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                "🔄 Сменить акк",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Text(
+                                    "⚠️ Важно: нельзя использовать один аккаунт на нескольких пользователей с одинаковыми хешами — у каждого должен быть свой уникальный хеш.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+
+                                if (cookieCheckResults.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        cookieCheckResults.forEach { res ->
+                                            Text(
+                                                text = if (res.isAlive) "✓ Аккаунт #${res.index}: ${res.message} (${res.cookieCount} кук)"
+                                                else "✕ Аккаунт #${res.index}: ${res.message}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (res.isAlive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1969,7 +2910,7 @@ fun SettingsTabContent(
                 tunnelReconnecting = tunnelReconnecting,
                 connectCancelArmed = connectCancelArmed,
                 cooldownSeconds = cooldownSeconds,
-                enabled = (isValid && cooldownSeconds == 0 && !tunnelConnecting && !tunnelReconnecting) ||
+                enabled = (cooldownSeconds == 0 && !tunnelConnecting && !tunnelReconnecting) ||
                         tunnelRunning ||
                         tunnelReconnecting ||
                         (tunnelConnecting && connectCancelArmed),
@@ -1982,6 +2923,9 @@ fun SettingsTabContent(
                         }
                         tunnelConnecting -> {
                             // Grace: игнор
+                        }
+                        !isValid -> {
+                            showSetupGuideDialog = true
                         }
                         else -> {
                             requestVpnAndStart()
@@ -3233,3 +4177,4 @@ private fun GoDnsDropdownItem(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
     )
 }
+

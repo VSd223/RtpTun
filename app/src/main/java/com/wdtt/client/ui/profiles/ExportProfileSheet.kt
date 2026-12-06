@@ -56,8 +56,29 @@ fun ExportProfileSheet(
     var selectedFormatIndex by remember { mutableIntStateOf(0) }
     val isProtected = profile.isReadOnly || profile.groupId.isNotBlank()
 
-    val formats = remember(profile, serverDtlsPort, isProtected) {
-        val cipherBlob = ConfigCipher.encryptProfileToBlob(profile)
+    val settingsStore = remember(context) { com.wdtt.client.SettingsStore(context) }
+    val globalVkCookies by settingsStore.vkCookies.collectAsState(initial = "")
+    val globalVkAuthMode by settingsStore.vkAuthMode.collectAsState(initial = "anonymous")
+    val globalVkHashes by settingsStore.globalVkHashes.collectAsState(initial = "")
+    val effectiveHashes = remember(profile.vkHashes, profile.useGlobalHashes, globalVkHashes) {
+        profile.vkHashes.ifBlank { if (profile.useGlobalHashes) globalVkHashes else "" }
+    }
+    val effectiveCookies = remember(profile.vkCookies, globalVkCookies, globalVkAuthMode) {
+        profile.vkCookies.ifBlank {
+            if (globalVkAuthMode.equals("cookies", ignoreCase = true)) globalVkCookies else ""
+        }
+    }
+    var includeEncryptedCookies by remember(effectiveCookies) { mutableStateOf(effectiveCookies.isNotBlank()) }
+
+    val formats = remember(profile, serverDtlsPort, isProtected, effectiveHashes, effectiveCookies, includeEncryptedCookies) {
+        val cookiesToExport = if (includeEncryptedCookies) effectiveCookies else ""
+        val authModeToExport = if (cookiesToExport.isNotBlank()) profile.vkAuthMode.ifBlank { "cookies" } else ""
+        val exportProfile = if (effectiveHashes != profile.vkHashes) profile.copy(vkHashes = effectiveHashes) else profile
+        val cipherBlob = ConfigCipher.encryptProfileToBlob(
+            exportProfile,
+            cookiesOverride = cookiesToExport,
+            authModeOverride = authModeToExport
+        )
 
         if (isProtected) {
             listOf(
@@ -67,9 +88,13 @@ fun ExportProfileSheet(
             val exportPeer = PeerAddress.ensurePort(profile.peer, serverDtlsPort)
             val nameEsc = URLEncoder.encode(profile.name, "UTF-8")
             val peerEsc = URLEncoder.encode(exportPeer, "UTF-8")
-            val hashesEsc = URLEncoder.encode(profile.vkHashes, "UTF-8")
+            val hashesEsc = URLEncoder.encode(effectiveHashes, "UTF-8")
             val passEsc = URLEncoder.encode(profile.password, "UTF-8")
-            val baseQuery = "name=$nameEsc&peer=$peerEsc&hashes=$hashesEsc&workers=${profile.workersPerHash}&port=${profile.listenPort}&pass=$passEsc"
+            val encCookiesToken = ConfigCipher.encryptCookiesToken(cookiesToExport)
+            val cookiesParam = if (encCookiesToken.isNotEmpty()) {
+                "&vkc=${URLEncoder.encode(encCookiesToken, "UTF-8")}&vkAuth=cookies&locked=1"
+            } else ""
+            val baseQuery = "name=$nameEsc&peer=$peerEsc&hashes=$hashesEsc&workers=${profile.workersPerHash}&port=${profile.listenPort}&pass=$passEsc$cookiesParam"
 
             listOf(
                 "ptvb://" to "ptvb://config?$baseQuery",
