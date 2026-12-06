@@ -2327,7 +2327,7 @@ data class TunnelParams(
     val protocol: String = "udp",
     val captchaMode: String = "auto", // "auto", "wv" или "rjs"
     val captchaSolveMethod: String = "auto", // "manual" или "auto"
-    val vkAuthMode: String = "anonymous", // "account", "cookies" или "anonymous"
+    val vkAuthMode: String = "teams", // "account", "cookies" или "anonymous"
     val vkCookies: String = "", // call-only cookies VK
     val vkAnonPath: String = "vkcalls", // "vkcalls" или "legacy" (только anonymous)
     val goDnsArg: String = "yandex", // yandex/cloudflare/google, doh-*, custom:IP, doh:URL

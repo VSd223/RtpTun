@@ -231,7 +231,20 @@ fun SettingsTabContent(
     var useWVCaptcha by rememberSaveable { mutableStateOf(false) }
     var isManualMode by rememberSaveable { mutableStateOf(true) }
     var wbvManualMode by rememberSaveable { mutableStateOf(true) }
-    var vkAuthModeState by rememberSaveable { mutableStateOf("anonymous") }
+    val savedVkAuthMode by settingsStore.vkAuthMode.collectAsStateWithLifecycle(initialValue = "teams")
+    var vkAuthModeState by rememberSaveable { mutableStateOf("teams") }
+    LaunchedEffect(savedVkAuthMode) {
+        val norm = when {
+            savedVkAuthMode.equals("cookies", ignoreCase = true) -> "cookies"
+            savedVkAuthMode.equals("teams", ignoreCase = true) -> "teams"
+            savedVkAuthMode.equals("anonymous", ignoreCase = true) -> "anonymous"
+            savedVkAuthMode.equals("account", ignoreCase = true) -> "account"
+            else -> "teams"
+        }
+        if (vkAuthModeState != norm) {
+            vkAuthModeState = norm
+        }
+    }
     var vkAccountAuth by rememberSaveable { mutableStateOf(false) }
     val vkCookiesMode = vkAuthModeState.equals("cookies", ignoreCase = true)
     val vkTeamsMode = vkAuthModeState.equals("teams", ignoreCase = true)
@@ -370,8 +383,9 @@ fun SettingsTabContent(
         vkAuthModeState = when {
             vkAuthMode.equals("cookies", ignoreCase = true) -> "cookies"
             vkAuthMode.equals("teams", ignoreCase = true) -> "teams"
+            vkAuthMode.equals("anonymous", ignoreCase = true) -> "anonymous"
             vkAuthMode.equals("account", ignoreCase = true) -> "account"
-            else -> "anonymous"
+            else -> "teams"
         }
         vkAccountAuth = vkAuthModeState == "account"
         vkCookiesInput = settingsStore.vkCookies.first()

@@ -406,7 +406,7 @@ class SettingsStore(context: Context) {
     // ═══ Captcha Solve Mode ═══
     val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
     val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
-    val vkAuthMode: Flow<String> = dataStore.data.map { it[VK_AUTH_MODE] ?: "anonymous" }
+    val vkAuthMode: Flow<String> = dataStore.data.map { it[VK_AUTH_MODE] ?: "teams" }
     val vkCookies: Flow<String> = dataStore.data.map {
         readSecret(it, VK_COOKIES_ENCRYPTED)
     }.flowOn(Dispatchers.IO)

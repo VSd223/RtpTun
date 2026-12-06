@@ -219,7 +219,7 @@ fun AntiBlockTab(
             }
         }
 
-        // ═══ 1. Обход Капчи & VK Режим ═══
+        // ═══ 1. Обход капчи и путь анонимизации ═══
         AppSectionCard {
             Column(
                 modifier = Modifier
@@ -238,7 +238,7 @@ fun AntiBlockTab(
                         modifier = Modifier.size(20.dp)
                     )
                     Text(
-                        text = "Обход капчи и VK протокол",
+                        text = "Обход капчи и путь анонимизации",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
@@ -247,7 +247,7 @@ fun AntiBlockTab(
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Режим обхода (Звонок или Капча)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
-                    
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
