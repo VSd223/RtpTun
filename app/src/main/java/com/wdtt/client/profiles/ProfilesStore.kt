@@ -284,7 +284,7 @@ class ProfilesStore(context: Context) {
                 val matched = newProfiles.firstOrNull { it.name == prevActive?.name }
                     ?: newProfiles.firstOrNull { PeerAddress.host(it.peer) == PeerAddress.host(prevActive?.peer.orEmpty()) }
                     ?: newProfiles.first()
-                applyProfile(appContext, matched.id)
+                applyProfile(appContext, matched.id, preserveUserTuning = true)
             }
 
             saveSubscription(
@@ -562,7 +562,7 @@ class ProfilesStore(context: Context) {
         }
     }
 
-    suspend fun applyProfile(context: Context, id: String) {
+    suspend fun applyProfile(context: Context, id: String, preserveUserTuning: Boolean = false) {
         val p = getProfileOnce(id) ?: return
         val finalHashes = if (p.useGlobalHashes) {
             val global = settings.globalVkHashes.first()
@@ -573,7 +573,12 @@ class ProfilesStore(context: Context) {
         val manualPorts = settings.manualPortsEnabled.first()
         val serverDtlsPort = if (manualPorts) settings.serverDtlsPort.first() else 56000
         val peerWithPort = PeerAddress.ensurePort(p.peer, serverDtlsPort)
-        settings.save(peerWithPort, finalHashes, "", p.workersPerHash, "udp", p.listenPort)
+        val effectiveWorkers = if (preserveUserTuning) {
+            settings.workersPerHash.first()
+        } else {
+            p.workersPerHash
+        }
+        settings.save(peerWithPort, finalHashes, "", effectiveWorkers, "udp", p.listenPort)
         settings.saveConnectionPassword(p.password)
         if (p.vkCookies.isNotBlank()) {
             val scoped = VkWebViewCookies.formatCallOnlyPool(p.vkCookies).ifBlank { p.vkCookies }
@@ -585,7 +590,14 @@ class ProfilesStore(context: Context) {
         } else if (p.isReadOnly || p.groupId.isNotBlank()) {
             // Если из подписки/ссылки убрали cookies — очищаем старые и сбрасываем режим
             settings.saveVkCookies("")
-            settings.saveVkAuthMode(p.vkAuthMode.ifBlank { "anonymous" })
+            if (p.vkAuthMode.isNotBlank()) {
+                settings.saveVkAuthMode(p.vkAuthMode)
+            } else {
+                val currentMode = settings.vkAuthMode.first()
+                if (currentMode.equals("cookies", ignoreCase = true) || (!preserveUserTuning && currentMode.isBlank())) {
+                    settings.saveVkAuthMode(if (finalHashes.isBlank()) "teams" else "anonymous")
+                }
+            }
         } else if (p.vkAuthMode.isNotBlank()) {
             settings.saveVkAuthMode(p.vkAuthMode)
         }

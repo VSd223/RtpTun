@@ -356,10 +356,16 @@ fun SettingsTabContent(
             .filter { it.isNotBlank() && it.length >= 16 }
             .distinct()
         val initialHashesCount = initialHashesList.size.coerceAtLeast(1)
-        workersInput = roundToGroup(
-            workers.toFloat(),
-            SettingsStore.maxAnonymousWorkers(initialHashesCount).toFloat()
-        )
+        val normAuthMode = when {
+            vkAuthMode.equals("cookies", ignoreCase = true) -> "cookies"
+            vkAuthMode.equals("teams", ignoreCase = true) -> "teams"
+            vkAuthMode.equals("anonymous", ignoreCase = true) -> "anonymous"
+            vkAuthMode.equals("account", ignoreCase = true) -> "account"
+            else -> "teams"
+        }
+        vkAuthModeState = normAuthMode
+        vkAccountAuth = normAuthMode == "account"
+        workersInput = clampWorkersForMode(workers.toFloat(), normAuthMode, initialHashesCount)
         portInput = port.toString()
         manualPortsEnabled = manualPorts
         serverDtlsPortInput = (embeddedPort ?: serverDtlsPort).toString()
@@ -416,8 +422,8 @@ fun SettingsTabContent(
         }
     }
 
-    LaunchedEffect(currentProfileId, savedPeer, savedWorkers, savedListenPort, vkAuthModeState, combinedHashes) {
-        if (currentProfileId.isBlank()) return@LaunchedEffect
+    LaunchedEffect(initialized, currentProfileId, savedPeer, savedWorkers, savedListenPort, vkAuthModeState, combinedHashes) {
+        if (!initialized || currentProfileId.isBlank()) return@LaunchedEffect
         if (savedPeer.isNotBlank()) {
             peerInput = PeerAddress.host(savedPeer)
             PeerAddress.port(savedPeer)?.let { embedded ->
@@ -425,20 +431,8 @@ fun SettingsTabContent(
             }
         }
         portInput = savedListenPort.toString()
-        if (vkCookiesMode) {
-            val coerced = savedWorkers.coerceIn(1, SettingsStore.VK_COOKIES_MAX_WORKERS)
-            workersInput = (if (savedWorkers > SettingsStore.VK_COOKIES_MAX_WORKERS) SettingsStore.VK_COOKIES_DEFAULT_WORKERS else coerced).toFloat()
-        } else if (vkTeamsMode) {
-            workersInput = roundToGroup(savedWorkers.toFloat(), SettingsStore.VK_TEAMS_MAX_WORKERS.toFloat(), false)
-        } else {
-            val hashesCount = combinedHashes.split(",").filter { it.isNotBlank() }.size.coerceAtLeast(1)
-            val maxW = if (vkAccountAuth) {
-                SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
-            } else {
-                SettingsStore.maxAnonymousWorkers(hashesCount).toFloat()
-            }
-            workersInput = roundToGroup(savedWorkers.toFloat(), maxW, vkAccountAuth)
-        }
+        val hashesCount = combinedHashes.split(",").filter { it.isNotBlank() }.size.coerceAtLeast(1)
+        workersInput = clampWorkersForMode(savedWorkers.toFloat(), vkAuthModeState, hashesCount)
     }
 
     LaunchedEffect(savedManualPortsEnabled) {
@@ -496,47 +490,55 @@ fun SettingsTabContent(
 
     var saveJob by remember { mutableStateOf<Job?>(null) }
 
-    fun saveTunnelSettingsNow(hashes: String = combinedHashes, onSaved: (() -> Unit)? = null) {
-        saveJob?.cancel()
-        scope.launch {
-            val savedLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
-            val hashesList = hashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
-            val hashesCount = hashesList.size.coerceAtLeast(1)
-            val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-            val finalWorkers = when {
-                vkTeamsMode -> workersInput.toInt().coerceIn(9, SettingsStore.VK_TEAMS_MAX_WORKERS)
-                vkCookiesMode -> workersInput.toInt().coerceIn(1, SettingsStore.VK_COOKIES_MAX_WORKERS)
-                vkAccountAuth -> workersInput.toInt().coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
-                else -> workersInput.toInt().coerceIn(9, maxW)
-            }
-            val host = PeerAddress.host(peerInput.trim())
+    fun persistTuning(hashes: String, authMode: String, workersVal: Float) {
+        val savedLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
+        val hashesList = hashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
+        val hashesCount = hashesList.size.coerceAtLeast(1)
+        val finalWorkers = finalWorkersForMode(workersVal, authMode, hashesCount)
+        val host = PeerAddress.host(peerInput.trim())
+        val sniCopy = sniInput
+        TunnelManager.scope.launch {
             settingsStore.save(
                 host, hashes, "",
-                finalWorkers, "udp", savedLocalPort, sniInput
+                finalWorkers, "udp", savedLocalPort, sniCopy
             )
-            onSaved?.invoke()
+            settingsStore.saveVkAuthMode(authMode)
+            val activeId = settingsStore.currentProfileId.first()
+            if (activeId.isNotBlank()) {
+                val activeProfile = profilesStore.getProfileOnce(activeId)
+                if (activeProfile != null && !activeProfile.isReadOnly) {
+                    profilesStore.saveProfile(
+                        activeProfile.copy(
+                            workersPerHash = finalWorkers,
+                            vkAuthMode = authMode
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveTunnelSettingsNow(
+        hashes: String = combinedHashes,
+        authMode: String = vkAuthModeState,
+        workersVal: Float = workersInput,
+        onSaved: (() -> Unit)? = null
+    ) {
+        saveJob?.cancel()
+        persistTuning(hashes, authMode, workersVal)
+        if (onSaved != null) {
+            scope.launch { onSaved.invoke() }
         }
     }
 
     fun scheduleSave() {
         saveJob?.cancel()
-        saveJob = scope.launch {
-            delay(300)
-            val savedLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
-            val hashesList = combinedHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
-            val hashesCount = hashesList.size.coerceAtLeast(1)
-            val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-            val finalWorkers = when {
-                vkTeamsMode -> workersInput.toInt().coerceIn(9, SettingsStore.VK_TEAMS_MAX_WORKERS)
-                vkCookiesMode -> workersInput.toInt().coerceIn(1, SettingsStore.VK_COOKIES_MAX_WORKERS)
-                vkAccountAuth -> workersInput.toInt().coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
-                else -> workersInput.toInt().coerceIn(9, maxW)
-            }
-            val host = PeerAddress.host(peerInput.trim())
-            settingsStore.save(
-                host, combinedHashes, "",
-                finalWorkers, "udp", savedLocalPort, sniInput
-            )
+        val hashesSnap = combinedHashes
+        val authSnap = vkAuthModeState
+        val workersSnap = workersInput
+        saveJob = TunnelManager.scope.launch {
+            delay(250)
+            persistTuning(hashesSnap, authSnap, workersSnap)
         }
     }
 
@@ -794,6 +796,14 @@ fun SettingsTabContent(
 
                     if (currentProfileIdStr.isEmpty() || (currentProfile != null && currentProfile.useGlobalHashes)) {
                         settingsStore.saveGlobalVkHashes(combined)
+                    }
+                    if (currentProfile != null) {
+                        profilesStore.saveProfile(
+                            currentProfile.copy(
+                                vkHashes = combined,
+                                useGlobalHashes = combined.isBlank() && !currentProfile.vkAuthMode.equals("teams", ignoreCase = true)
+                            )
+                        )
                     }
 
                     // Coerce workers count to new max immediately!
@@ -2222,8 +2232,9 @@ fun SettingsTabContent(
                         selected = currentWorkersVal.roundToInt() == preset,
                         onClick = {
                             if (!tunnelRunning) {
-                                workersInput = preset.toFloat()
-                                scheduleSave()
+                                val nextWorkers = preset.toFloat()
+                                workersInput = nextWorkers
+                                saveTunnelSettingsNow(workersVal = nextWorkers)
                             }
                         },
                         label = {
@@ -2260,7 +2271,9 @@ fun SettingsTabContent(
                     ) {
                         vkAuthModeState = "anonymous"
                         vkAccountAuth = false
-                        scope.launch { settingsStore.saveVkAuthMode("anonymous") }
+                        val nextWorkers = clampWorkersForMode(workersInput, "anonymous", filledHashCount.coerceAtLeast(1))
+                        workersInput = nextWorkers
+                        saveTunnelSettingsNow(authMode = "anonymous", workersVal = nextWorkers)
                     }
                     ProtocolChip(
                         label = "Cookies VK",
@@ -2270,9 +2283,9 @@ fun SettingsTabContent(
                     ) {
                         vkAuthModeState = "cookies"
                         vkAccountAuth = false
-                        workersInput = SettingsStore.VK_COOKIES_DEFAULT_WORKERS.toFloat()
-                        scope.launch { settingsStore.saveVkAuthMode("cookies") }
-                        scheduleSave()
+                        val nextWorkers = SettingsStore.VK_COOKIES_DEFAULT_WORKERS.toFloat()
+                        workersInput = nextWorkers
+                        saveTunnelSettingsNow(authMode = "cookies", workersVal = nextWorkers)
                     }
                     ProtocolChip(
                         label = "VK Teams",
@@ -2282,9 +2295,9 @@ fun SettingsTabContent(
                     ) {
                         vkAuthModeState = "teams"
                         vkAccountAuth = false
-                        workersInput = roundToGroup(workersInput, SettingsStore.VK_TEAMS_MAX_WORKERS.toFloat(), false)
-                        scope.launch { settingsStore.saveVkAuthMode("teams") }
-                        scheduleSave()
+                        val nextWorkers = clampWorkersForMode(workersInput, "teams", filledHashCount.coerceAtLeast(1))
+                        workersInput = nextWorkers
+                        saveTunnelSettingsNow(authMode = "teams", workersVal = nextWorkers)
                     }
                 }
 
@@ -2496,6 +2509,14 @@ fun SettingsTabContent(
                                         if (currentProfileIdStr.isEmpty() || (currentProfile != null && currentProfile.useGlobalHashes)) {
                                             settingsStore.saveGlobalVkHashes(merged)
                                         }
+                                        if (currentProfile != null) {
+                                            profilesStore.saveProfile(
+                                                currentProfile.copy(
+                                                    vkHashes = merged,
+                                                    useGlobalHashes = merged.isBlank() && !currentProfile.vkAuthMode.equals("teams", ignoreCase = true)
+                                                )
+                                            )
+                                        }
                                         saveTunnelSettingsNow(merged)
                                     }
                                 },
@@ -2528,8 +2549,11 @@ fun SettingsTabContent(
                             )
 
                             val activeProfForCookies = profiles.find { it.id == currentProfileId }
-                            val cookiesProtected = activeProfForCookies != null &&
-                                (activeProfForCookies.isReadOnly || activeProfForCookies.groupId.isNotBlank())
+                            var overrideProtectedCookies by rememberSaveable(currentProfileId) { mutableStateOf(false) }
+                            val hasEmbeddedProtectedCookies = activeProfForCookies != null &&
+                                (activeProfForCookies.isReadOnly || activeProfForCookies.groupId.isNotBlank()) &&
+                                activeProfForCookies.vkCookies.isNotBlank()
+                            val cookiesProtected = hasEmbeddedProtectedCookies && !overrideProtectedCookies
 
                             if (cookiesProtected) {
                                 Surface(
@@ -2540,20 +2564,35 @@ fun SettingsTabContent(
                                     Row(
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Icon(
-                                            Icons.Default.Lock,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Text(
-                                            "VK Cookies скрыты и защищены профилем",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontWeight = FontWeight.Medium,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                                        )
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Lock,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Text(
+                                                "VK Cookies скрыты и защищены профилем",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                vkCookiesInput = ""
+                                                overrideProtectedCookies = true
+                                            },
+                                            enabled = !tunnelRunning
+                                        ) {
+                                            Text("Загрузить свои", maxLines = 1, softWrap = false)
+                                        }
                                     }
                                 }
                             } else {
@@ -3019,6 +3058,46 @@ fun SettingsTabContent(
                         }
                     }
                 }
+
+                if (!vkTeamsMode && !vkCookiesMode) {
+                    Surface(
+                        onClick = { if (!tunnelRunning) showHashesDialog = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (filledHashCount == 0) MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
+                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    "VK Хеши звонков",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    if (filledHashCount > 0) "Задано хешей: $filledHashCount/${SettingsStore.MAX_VK_HASHES} • нажмите, чтобы добавить или изменить"
+                                    else "Хеши не заданы — нажмите, чтобы загрузить или добавить",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (filledHashCount == 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Text(
+                                text = if (filledHashCount > 0) "Изменить" else "Добавить",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -3350,6 +3429,34 @@ private fun roundToGroup(value: Float, maxW: Float = 96f, accountMode: Boolean =
     }
     val rounded = (Math.round(value / WORKERS_PER_GROUP) * WORKERS_PER_GROUP).toFloat()
     return rounded.coerceIn(WORKERS_PER_GROUP.toFloat(), maxW)
+}
+
+private fun clampWorkersForMode(workers: Float, authMode: String, hashCount: Int): Float {
+    return when {
+        authMode.equals("cookies", ignoreCase = true) -> {
+            val w = workers.roundToInt()
+            (if (w > SettingsStore.VK_COOKIES_MAX_WORKERS) SettingsStore.VK_COOKIES_DEFAULT_WORKERS
+            else w.coerceIn(1, SettingsStore.VK_COOKIES_MAX_WORKERS)).toFloat()
+        }
+        authMode.equals("account", ignoreCase = true) -> {
+            workers.roundToInt().coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS).toFloat()
+        }
+        authMode.equals("teams", ignoreCase = true) -> {
+            roundToGroup(workers, SettingsStore.VK_TEAMS_MAX_WORKERS.toFloat(), false)
+        }
+        else -> {
+            roundToGroup(workers, SettingsStore.maxAnonymousWorkers(hashCount.coerceAtLeast(1)).toFloat(), false)
+        }
+    }
+}
+
+private fun finalWorkersForMode(workers: Float, authMode: String, hashCount: Int): Int {
+    return when {
+        authMode.equals("teams", ignoreCase = true) -> workers.toInt().coerceIn(9, SettingsStore.VK_TEAMS_MAX_WORKERS)
+        authMode.equals("cookies", ignoreCase = true) -> workers.toInt().coerceIn(1, SettingsStore.VK_COOKIES_MAX_WORKERS)
+        authMode.equals("account", ignoreCase = true) -> workers.toInt().coerceIn(1, SettingsStore.VK_ACCOUNT_MAX_WORKERS)
+        else -> workers.toInt().coerceIn(9, SettingsStore.maxAnonymousWorkers(hashCount.coerceAtLeast(1)))
+    }
 }
 
 // ═══ Модальное окно хешей ═══

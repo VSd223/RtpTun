@@ -369,6 +369,7 @@ fun ProfilesTab(
 
     var editorVisible by rememberSaveable { mutableStateOf(false) }
     var editingProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editingReadOnly by rememberSaveable { mutableStateOf(false) }
     var nameInput by rememberSaveable { mutableStateOf("") }
     var peerInput by rememberSaveable { mutableStateOf("") }
     var h1Input by rememberSaveable { mutableStateOf("") }
@@ -660,10 +661,7 @@ fun ProfilesTab(
     }
 
     fun openEditor(profile: ConnectionProfile? = null) {
-        if (profile != null && (profile.isReadOnly || profile.groupId.isNotBlank())) {
-            Toast.makeText(context, "🔒 Защищенный конфиг. Параметры сервера защищены от изменений.", Toast.LENGTH_LONG).show()
-            return
-        }
+        editingReadOnly = profile != null && (profile.isReadOnly || profile.groupId.isNotBlank())
         editingProfileId = profile?.id
         nameInput = profile?.name ?: ""
         peerInput = profile?.peer ?: ""
@@ -695,7 +693,7 @@ fun ProfilesTab(
         val port = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000
         val password = passwordInput.trim()
         
-        if (peer.isBlank() || password.isBlank()) {
+        if (!editingReadOnly && (peer.isBlank() || password.isBlank())) {
             Toast.makeText(context, "Заполните IP сервера и пароль", Toast.LENGTH_SHORT).show()
             return
         }
@@ -703,6 +701,7 @@ fun ProfilesTab(
         editorVisible = false
 
         val currentEditId = editingProfileId
+        val wasReadOnly = editingReadOnly
         scope.launch {
             if (currentEditId == null) {
                 val p = profilesStore.createProfile(name, peer, hashes, workers, port, password, "")
@@ -710,25 +709,42 @@ fun ProfilesTab(
                 Toast.makeText(context, "Профиль «$name» создан ✓", Toast.LENGTH_SHORT).show()
             } else {
                 val existingProfile = profiles.firstOrNull { it.id == currentEditId }
-                val existingTraffic = existingProfile?.trafficMb ?: 0.0
-                val existingGroupId = existingProfile?.groupId ?: ""
-                profilesStore.saveProfile(
-                    ConnectionProfile(
-                        id = currentEditId,
-                        name = name,
-                        peer = peer,
+                if (wasReadOnly && existingProfile != null) {
+                    val updated = existingProfile.copy(
                         vkHashes = hashes,
                         workersPerHash = workers,
-                        listenPort = port,
-                        password = password,
-                        trafficMb = existingTraffic,
-                        groupId = existingGroupId,
-                        useGlobalHashes = false,
-                        vkCookies = existingProfile?.vkCookies ?: "",
-                        vkAuthMode = existingProfile?.vkAuthMode ?: ""
+                        useGlobalHashes = hashes.isBlank() && !existingProfile.vkAuthMode.equals("teams", ignoreCase = true)
                     )
-                )
-                Toast.makeText(context, "Профиль «$name» сохранен ✓", Toast.LENGTH_SHORT).show()
+                    profilesStore.saveProfile(updated)
+                    if (currentEditId == currentProfileId) {
+                        val manualPorts = settingsStore.manualPortsEnabled.first()
+                        val serverDtlsPort = if (manualPorts) settingsStore.serverDtlsPort.first() else 56000
+                        val peerWithPort = PeerAddress.ensurePort(updated.peer, serverDtlsPort)
+                        val finalHashes = if (updated.useGlobalHashes) globalHashes.ifEmpty { hashes } else hashes
+                        settingsStore.save(peerWithPort, finalHashes, "", workers, "udp", updated.listenPort)
+                    }
+                    Toast.makeText(context, "Хеши и потоки для «${existingProfile.name}» сохранены ✓", Toast.LENGTH_SHORT).show()
+                } else {
+                    val existingTraffic = existingProfile?.trafficMb ?: 0.0
+                    val existingGroupId = existingProfile?.groupId ?: ""
+                    profilesStore.saveProfile(
+                        ConnectionProfile(
+                            id = currentEditId,
+                            name = name,
+                            peer = peer,
+                            vkHashes = hashes,
+                            workersPerHash = workers,
+                            listenPort = port,
+                            password = password,
+                            trafficMb = existingTraffic,
+                            groupId = existingGroupId,
+                            useGlobalHashes = false,
+                            vkCookies = existingProfile?.vkCookies ?: "",
+                            vkAuthMode = existingProfile?.vkAuthMode ?: ""
+                        )
+                    )
+                    Toast.makeText(context, "Профиль «$name» сохранен ✓", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -738,36 +754,59 @@ fun ProfilesTab(
             onDismissRequest = { editorVisible = false },
             properties = androidx.compose.ui.window.DialogProperties(decorFitsSystemWindows = false),
             modifier = Modifier.imePadding(),
-            title = { Text(if (editingProfileId == null) "Новый профиль" else "Редактировать профиль") },
+            title = {
+                Text(
+                    when {
+                        editingProfileId == null -> "Новый профиль"
+                        editingReadOnly -> "Хеши и потоки"
+                        else -> "Редактировать профиль"
+                    }
+                )
+            },
             text = {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.verticalScroll(rememberScrollState())
                 ) {
-                    OutlinedTextField(
-                        value = nameInput,
-                        onValueChange = { nameInput = it },
-                        label = { Text("Название") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    OutlinedTextField(
-                        value = peerInput,
-                        onValueChange = { peerInput = it },
-                        label = { Text("Peer (IP:Порт)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    OutlinedTextField(
-                        value = passwordInput,
-                        onValueChange = { passwordInput = it },
-                        label = { Text("Пароль") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    )
+                    if (editingReadOnly) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "🔒 Сервер и пароль защищены конфигом. Вы можете загружать, добавлять и менять VK-хеши и потоки.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = nameInput,
+                            onValueChange = { nameInput = it },
+                            label = { Text("Название") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        OutlinedTextField(
+                            value = peerInput,
+                            onValueChange = { peerInput = it },
+                            label = { Text("Peer (IP:Порт)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        OutlinedTextField(
+                            value = passwordInput,
+                            onValueChange = { passwordInput = it },
+                            label = { Text("Пароль") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                    }
 
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
@@ -2176,23 +2215,21 @@ fun ProfilesTab(
                                     )
                                 }
 
-                                if (!profile.isReadOnly) {
-                                    Spacer(Modifier.width(8.dp))
+                                Spacer(Modifier.width(8.dp))
 
-                                    androidx.compose.material3.FilledIconButton(
-                                        onClick = { openEditor(profile) },
-                                        modifier = Modifier.size(28.dp),
-                                        colors = androidx.compose.material3.IconButtonDefaults.filledIconButtonColors(
-                                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.Edit,
-                                            contentDescription = "Изменить",
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
+                                androidx.compose.material3.FilledIconButton(
+                                    onClick = { openEditor(profile) },
+                                    modifier = Modifier.size(28.dp),
+                                    colors = androidx.compose.material3.IconButtonDefaults.filledIconButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Edit,
+                                        contentDescription = if (profile.isReadOnly || profile.groupId.isNotBlank()) "Изменить хеши" else "Изменить",
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                 }
                             }
                         }

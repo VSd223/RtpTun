@@ -22,8 +22,8 @@ android {
         applicationId = "com.rtptun.client"
         minSdk = 28
         targetSdk = 35
-        versionCode = 45
-        versionName = "1.3.6"
+        versionCode = 46
+        versionName = "1.3.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
